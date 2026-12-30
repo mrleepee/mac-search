@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output="$PWD/target/mail"
+app="$output/Mac Search.app"
+mkdir -p "$output" "$app/Contents/MacOS"
+swift_command() {
+    xcrun swiftc -swift-version 6 -target arm64-apple-macosx14.0 -module-cache-path "$output/modules" \
+        -parse-as-library -warnings-as-errors -O macos/Sources/{MIME,MailImport,MailSearch,Demo}.swift "$@"
+}
+swift_command macos/Tests/MailTests.swift -o "$output/MailTests"
+"$output/MailTests"
+swift_command macos/Sources/MacSearch.swift -o "$app/Contents/MacOS/MacSearch"
+plutil -lint macos/Info.plist
+cp macos/Info.plist "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+echo "Built $app"
+if [[ $# -gt 0 && "$1" == "--open" ]]; then open "$app"; fi
