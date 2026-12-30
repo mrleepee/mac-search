@@ -15,6 +15,7 @@ pub struct OEnt {
     pub kind: u8,
     pub size: u64,
     pub mtime: u32,
+    pub mtime_nsec: u32,
     /// `index::name_mask` of the entry's name, so a search rejects most of
     /// the overlay with one AND.
     pub mask: u64,
@@ -28,7 +29,7 @@ impl OEnt {
     /// `path` may be the whole path or just the name.
     pub fn new(path: &[u8], kind: u8, size: u64, mtime: u32) -> OEnt {
         let name = &path[path.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1)..];
-        OEnt { kind, size, mtime, mask: crate::index::name_mask(name), prior: 0, slot: 0 }
+        OEnt { kind, size, mtime, mtime_nsec: 0, mask: crate::index::name_mask(name), prior: 0, slot: 0 }
     }
 }
 
@@ -309,7 +310,7 @@ impl Live {
         for r in &listing.ents {
             let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
             let child = join(&p, name);
-            let now = OEnt::new(name, r.kind, r.size, r.mtime);
+            let now = OEnt { mtime_nsec: r.mtime_nsec, ..OEnt::new(name, r.kind, r.size, r.mtime) };
             match cur.remove(name) {
                 None => {
                     let scan = f.scans.remove(&child);
@@ -327,7 +328,11 @@ impl Live {
                         self.kill_subtree(c as u32);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime) {
+                    } else if now.kind & 3 != KIND_DIR
+                        && (self.base.size_raw(c) != enc_size(now.size)
+                            || self.base.mtime(c) != now.mtime
+                            || self.base.mtime_nsec()[c] != now.mtime_nsec)
+                    {
                         self.kill(c as u32);
                         self.put(child, now);
                     }
@@ -341,7 +346,7 @@ impl Live {
                         self.drop_over_subtree(&child);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if (old.kind, old.size, old.mtime) != (now.kind, now.size, now.mtime) {
+                    } else if (old.kind, old.size, old.mtime, old.mtime_nsec) != (now.kind, now.size, now.mtime, now.mtime_nsec) {
                         self.put(child, now);
                     }
                 }
@@ -379,7 +384,7 @@ impl Live {
         self.trees.push(path.clone());
         let ls = scan.unwrap_or_else(|| walk::scan(&path, 4));
         for_each_path(&ls, &path, |p, r| {
-            let e = OEnt::new(&p, r.kind, r.size, r.mtime);
+            let e = OEnt { mtime_nsec: r.mtime_nsec, ..OEnt::new(&p, r.kind, r.size, r.mtime) };
             self.put(p, e);
         });
     }
@@ -429,7 +434,13 @@ impl Live {
         let mut next = 1u32;
         while let Some((bd, path, id)) = stack.pop() {
             let mut l = Listing { id, names: Vec::new(), ents: Vec::new() };
-            let mut push = |l: &mut Listing, name: &[u8], kind: u8, size: u64, mtime: u32, child_path: Option<Vec<u8>>, bdir: Option<u32>| {
+            let mut push = |l: &mut Listing,
+                            name: &[u8],
+                            kind: u8,
+                            size: u64,
+                            (mtime, mtime_nsec): (u32, u32),
+                            child_path: Option<Vec<u8>>,
+                            bdir: Option<u32>| {
                 let child = match child_path {
                     Some(cp) => {
                         let c = next;
@@ -439,7 +450,7 @@ impl Live {
                     }
                     None => NONE,
                 };
-                l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child });
+                l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, mtime_nsec, child });
                 l.names.extend_from_slice(name);
             };
             if let Some(d) = bd {
@@ -451,13 +462,13 @@ impl Live {
                     let k = self.base.kind(c);
                     let sub = self.base.dir_of(c as u32);
                     let cp = sub.map(|_| join(&path, &name));
-                    push(&mut l, &name, k, self.base.size_of(c), self.base.mtime(c), cp, sub);
+                    push(&mut l, &name, k, self.base.size_of(c), (self.base.mtime(c), self.base.mtime_nsec()[c]), cp, sub);
                 }
             }
             if let Some(kids) = by_parent.get(path.as_slice()) {
                 for &(name, o) in kids {
                     let descend = o.kind & 3 == KIND_DIR && o.kind & FLAG_MOUNT == 0;
-                    push(&mut l, name, o.kind, o.size, o.mtime, descend.then(|| join(&path, name)), None);
+                    push(&mut l, name, o.kind, o.size, (o.mtime, o.mtime_nsec), descend.then(|| join(&path, name)), None);
                 }
             }
             out.push(l);
@@ -528,7 +539,7 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     };
-    Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+    Some(OEnt { mtime_nsec: st.st_mtime_nsec as u32, ..OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32) })
 }
 
 #[cfg(test)]
@@ -541,7 +552,7 @@ mod tests {
         let comps: Vec<&[u8]> = root.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let k = comps.len() as u32;
         let above = |(i, c): (usize, &&[u8])| {
-            let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
+            let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, mtime_nsec: 0, child: i as u32 + 1 };
             Listing { id: i as u32, names: c.to_vec(), ents: vec![e] }
         };
         let mut ls: Vec<Listing> = comps.iter().enumerate().map(above).collect();

@@ -245,6 +245,7 @@ pub struct RawEnt {
     pub kind: u8,
     pub size: u64,
     pub mtime: u32,
+    pub mtime_nsec: u32,
     /// Temp id of the listing for this directory, or NONE.
     pub child: u32,
 }
@@ -535,8 +536,9 @@ fn parse_entry(b: &[u8], l: &mut Listing) {
         };
         f += 4;
     }
-    let mut mtime = 0u32;
+    let (mut mtime, mut mtime_nsec) = (0u32, 0u32);
     if common & libc::ATTR_CMN_MODTIME != 0 {
+        mtime_nsec = rd64(b, f + 8) as u32;
         mtime = (rd64(b, f) as i64).clamp(0, u32::MAX as i64) as u32;
         f += 16;
     }
@@ -567,7 +569,7 @@ fn parse_entry(b: &[u8], l: &mut Listing) {
     if name.is_empty() || name.len() > u16::MAX as usize {
         return;
     }
-    l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child: NONE });
+    l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, mtime_nsec, child: NONE });
     l.names.extend_from_slice(name);
 }
 
@@ -645,7 +647,15 @@ mod tests {
     /// merely named so is not).
     #[test]
     fn cachedir_is_seeded_from_an_index() {
-        let ent = |off: usize, len: usize, kind, child| RawEnt { name_off: off as u32, name_len: len as u16, kind, size: 0, mtime: 0, child };
+        let ent = |off: usize, len: usize, kind, child| RawEnt {
+            name_off: off as u32,
+            name_len: len as u16,
+            kind,
+            size: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+            child,
+        };
         let tag = CACHE_TAG.len();
         let ls = vec![
             Listing { id: 0, names: b"pq".to_vec(), ents: vec![ent(0, 1, KIND_DIR, 1), ent(1, 1, KIND_DIR, 2)] },
@@ -710,7 +720,7 @@ mod tests {
         let mut l = Listing {
             id: 0,
             names: b"CACHEDIR.TAG".to_vec(),
-            ents: vec![RawEnt { name_off: 0, name_len: 12, kind: KIND_FILE, size: 0, mtime: 0, child: NONE }],
+            ents: vec![RawEnt { name_off: 0, name_len: 12, kind: KIND_FILE, size: 0, mtime: 0, mtime_nsec: 0, child: NONE }],
         };
         // Learned when the tag is listed, forgotten when it isn't.
         let _ = LAZY.set(LazyDirs::build(b"/h", false));

@@ -79,6 +79,8 @@ pub struct Status {
     pub content_segments: usize,
     pub content_bytes: usize,
     pub content_pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_error: Option<String>,
     pub full_disk_access: bool,
     /// Writes the index files (false: following another process's).
     pub owner: bool,
@@ -111,6 +113,7 @@ struct Shared {
     content_tx: Sender<Resync>,
     content_rx: Mutex<Option<Receiver<Resync>>>,
     content_pending: AtomicUsize,
+    content_error: Mutex<Option<String>>,
     /// Files changed since their folder's last content sync.
     dirty: content::Dirty,
     /// Holding `lock`: this engine writes the index files. Another process
@@ -129,8 +132,8 @@ struct Shared {
     ours: Vec<u8>,
     /// The stream is still replaying history (until HISTORY_DONE).
     replaying: AtomicBool,
-    /// Follower: content dir mtime when its segments were last opened.
-    content_seen: Mutex<Option<std::time::SystemTime>>,
+    /// Follower: the last successfully loaded manifest, replaced by rename.
+    content_seen: Mutex<Option<(u64, std::time::SystemTime)>>,
     /// First run, until the whole disk is listed: indexes of just the
     /// folders searches asked about (see `with_names`).
     early: Mutex<Vec<Arc<Early>>>,
@@ -278,7 +281,7 @@ impl Engine {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctx, crx) = std::sync::mpsc::channel();
         let content = if owner { Content::open(dir.join("content")) } else { Content::open_shared(dir.join("content")) };
-        let content_ready = AtomicBool::new(!owner || !content.segs.is_empty());
+        let content_ready = AtomicBool::new(!content.segs.is_empty());
         let shared = Arc::new(Shared {
             live: RwLock::new(None),
             loading: (Mutex::new(loading.is_some()), Condvar::new()),
@@ -290,6 +293,7 @@ impl Engine {
             content_tx: ctx,
             content_rx: Mutex::new(Some(crx)),
             content_pending: AtomicUsize::new(0),
+            content_error: Mutex::new(None),
             dirty: Default::default(),
             owner: AtomicBool::new(owner),
             lock,
@@ -482,6 +486,7 @@ impl Engine {
             content_segments: c.segs.len(),
             content_bytes: c.bytes(),
             content_pending: self.s.content_pending.load(Ordering::Relaxed),
+            content_error: self.s.content_error.lock().unwrap().clone(),
             full_disk_access: walk::SKIP.get().is_none(),
             owner: self.s.owner(),
         }
@@ -524,6 +529,14 @@ impl Shared {
 
     fn owner(&self) -> bool {
         self.owner.load(Ordering::Relaxed)
+    }
+
+    // A follower has no content worker. On takeover the worker reconciles
+    // the whole live tree, so replaying a backlog would be redundant.
+    fn queue_content(&self, changes: Resync) {
+        if self.owner() {
+            let _ = self.content_tx.send(changes);
+        }
     }
 
     /// Run `f` on the name index. On the first run, before the whole disk
@@ -574,7 +587,7 @@ impl Shared {
             && content::in_scope(&e.dir, self.home.as_bytes())
             && !e.indexing.swap(true, Ordering::Relaxed)
         {
-            let _ = self.content_tx.send((Vec::new(), vec![e.dir.clone()]));
+            self.queue_content((Vec::new(), vec![e.dir.clone()]));
         }
     }
 
@@ -614,11 +627,17 @@ impl Shared {
             *self.live.write().unwrap() = Some(Live::new(base));
         }
         let cdir = self.dir.join("content");
-        let changed = std::fs::metadata(&cdir).and_then(|m| m.modified()).ok();
+        use std::os::unix::fs::MetadataExt;
+        let changed = std::fs::metadata(cdir.join("manifest")).and_then(|m| Ok((m.ino(), m.modified()?))).ok();
         let mut seen = self.content_seen.lock().unwrap();
-        if changed != *seen {
+        // If a concurrent merge retired inputs mid-read, retain the
+        // previous valid mapping and retry next time.
+        if changed != *seen
+            && let Some(next) = Content::try_open_shared(&cdir)
+        {
             *seen = changed;
-            *self.content.write().unwrap() = Content::open_shared(cdir);
+            *self.content.write().unwrap() = next;
+            self.content_ready.store(true, Ordering::Release);
         }
     }
 }
@@ -640,6 +659,7 @@ fn try_upgrade(s: &Arc<Shared>) -> bool {
     s.owner.store(true, Ordering::Relaxed);
     log("took over the index from a previous owner");
     *s.content.write().unwrap() = Content::open(s.dir.join("content"));
+    s.content_ready.store(false, Ordering::Release);
     rescan_unskipped(s);
     start_content(s);
     true
@@ -792,8 +812,10 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
             Ok((_, dirs)) => {
                 for dir in dirs {
                     let Some(e) = shared.early.lock().unwrap().iter().find(|e| e.dir == dir).cloned() else { continue };
-                    sync_wants(shared, &pool, content::wants(&e.live, &home, &[], std::slice::from_ref(&dir)));
-                    shared.content_early.lock().unwrap().push(dir);
+                    match sync_wants(shared, &pool, content::wants(&e.live, &home, &[], std::slice::from_ref(&dir))) {
+                        Ok(()) => shared.content_early.lock().unwrap().push(dir),
+                        Err(err) => log(format!("early content sync failed, retrying with full index: {err}")),
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -802,15 +824,15 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     }
     // Reconcile all of home once, right away (cheap when nothing changed),
     // then follow along with the name index's changes.
-    sync(shared, &pool, &home, &[], std::slice::from_ref(&home));
-    shared.content_ready.store(true, Ordering::Release);
+    let mut retry = Retry::default();
+    retry.record(shared, sync(shared, &pool, &home, &[], std::slice::from_ref(&home)));
     // Per-folder debounce: a folder is processed 2s after its last change,
     // or 5 min after its first pending one if it never goes quiet. A file you
     // save lands in ~2s; files apps rewrite every second (state, logs) cost
     // one reindex per 5 min instead of one per event batch.
     let mut pending: HashMap<(Vec<u8>, bool), (Instant, Instant)> = HashMap::new();
     loop {
-        let wait = if pending.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(250) };
+        let wait = if pending.is_empty() && retry.at.is_none() { Duration::from_secs(3600) } else { Duration::from_millis(250) };
         match rx.recv_timeout(wait) {
             Ok(first) => {
                 let now = Instant::now();
@@ -837,6 +859,15 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        // Keep draining notifications during an outage. Recompute from the
+        // latest live tree, even if no further filesystem events arrive.
+        if let Some(at) = retry.at {
+            if Instant::now() >= at && retry.record(shared, sync(shared, &pool, &home, &[], std::slice::from_ref(&home))) {
+                shared.dirty.clear(&pending.keys().cloned().collect::<Vec<_>>());
+                pending.clear();
+            }
+            continue;
+        }
         let ripe: Vec<(Vec<u8>, bool)> = pending
             .iter()
             .filter(|(_, (first, last))| last.elapsed() >= CONTENT_QUIET || first.elapsed() >= CONTENT_MAX_WAIT)
@@ -847,34 +878,64 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
         }
         let (mut dirs, mut trees) = (Vec::<Vec<u8>>::new(), Vec::<Vec<u8>>::new());
         for k in &ripe {
-            pending.remove(k);
             if k.1 { trees.push(k.0.clone()) } else { dirs.push(k.0.clone()) }
         }
-        sync(shared, &pool, &home, &dirs, &trees);
-        shared.dirty.clear(&ripe);
+        if retry.record(shared, sync(shared, &pool, &home, &dirs, &trees)) {
+            for k in &ripe {
+                pending.remove(k);
+            }
+            shared.dirty.clear(&ripe);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    at: Option<Instant>,
+}
+
+impl Retry {
+    fn record(&mut self, shared: &Shared, outcome: std::io::Result<()>) -> bool {
+        match outcome {
+            Ok(()) => {
+                *self = Self::default();
+                *shared.content_error.lock().unwrap() = None;
+                shared.content_pending.store(0, Ordering::Relaxed);
+                shared.content_ready.store(true, Ordering::Release);
+                true
+            }
+            Err(e) => {
+                let seconds = (1u64 << self.failures.min(6)).min(60);
+                self.failures = self.failures.saturating_add(1);
+                self.at = Some(Instant::now() + Duration::from_secs(seconds));
+                log(format!("content sync failed: {e}, retrying in {seconds}s"));
+                *shared.content_error.lock().unwrap() = Some(e.to_string());
+                shared.content_early.lock().unwrap().clear();
+                shared.content_ready.store(false, Ordering::Release);
+                false
+            }
+        }
     }
 }
 
 /// Bring the content index in line with the name index for these folders
 /// (direct children) and trees.
-fn sync(shared: &Shared, pool: &rayon::ThreadPool, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) {
+fn sync(shared: &Shared, pool: &rayon::ThreadPool, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) -> std::io::Result<()> {
     let wants = {
         let g = shared.live.read().unwrap();
-        let Some(live) = g.as_ref() else { return };
+        let Some(live) = g.as_ref() else { return Err(std::io::Error::other("name index unavailable")) };
         content::wants(live, home, dirs, trees)
     };
-    sync_wants(shared, pool, wants);
+    sync_wants(shared, pool, wants)
 }
 
 /// `sync`, given what the name index wants.
-fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bool, content::Docs)>) {
+fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bool, content::Docs)>) -> std::io::Result<()> {
     let t = Instant::now();
     // (A folder built early leaves segments behind; the build is still the first.)
     let first = !shared.content_ready.load(Ordering::Acquire);
-    let todo = shared.content.write().unwrap().diff(wants);
-    if todo.is_empty() {
-        return;
-    }
+    let todo = shared.content.read().unwrap().prepare(wants);
     let n = todo.len();
     shared.content_pending.store(n, Ordering::Relaxed);
     // A first build (fresh install, format change) is a one-time wait the
@@ -885,14 +946,14 @@ fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bo
     // 8 threads 17.2-17.5 s (61 s system CPU), 12 threads 22.0-24.3 s, 16
     // threads 27.2-30.1 s (250-300 s system CPU).
     let fast;
-    let pool = if first {
+    let pool = if first && n > 0 {
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
         fast = content_pool(threads, libc::qos_class_t::QOS_CLASS_USER_INITIATED);
         &fast
     } else {
         pool
     };
-    build_batches(shared, pool, &todo);
+    build_batches(shared, pool, &todo)?;
     drop(todo);
     // Keep the segment count small: merge size tiers of 8.
     loop {
@@ -904,33 +965,40 @@ fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bo
         };
         let merged = {
             let c = shared.content.read().unwrap();
-            pool.install(|| content::merge(&dir, id, &c.segments(&ids)))
+            pool.install(|| content::try_merge(&dir, id, &c.segments(&ids)))
         };
-        match merged {
-            Some(seg) => shared.content.write().unwrap().replace(&ids, seg),
-            None => break,
-        }
+        shared.content.write().unwrap().replace(&ids, merged?)?;
     }
     if n > 100 {
         log(format!("content: indexed {n} files in {:.2?}", t.elapsed()));
     }
-    release_memory();
+    if n > 0 {
+        release_memory();
+    }
+    Ok(())
 }
 
 /// Build `todo` into segments one batch (`Docs::batches`) at a time, each
-/// pushed when done. Two in flight overlapped one's single-threaded tail
+/// published together with the staged removals. Two in flight overlapped one's single-threaded tail
 /// with the next one's reads: on the M6 (Linux, ABBA n=10) 3.07 s instead
 /// of 3.33, but a first-run peak of 616 MB instead of 375.
-fn build_batches(shared: &Shared, pool: &rayon::ThreadPool, todo: &content::Docs) {
+fn build_batches(shared: &Shared, pool: &rayon::ThreadPool, todo: &content::Docs) -> std::io::Result<()> {
+    let mut built: Vec<content::Segment> = Vec::new();
     let dir = shared.content.read().unwrap().dir.clone();
     for range in todo.batches() {
         walk::yield_to_searches();
         let id = shared.content.write().unwrap().alloc_id();
-        if let Some(seg) = pool.install(|| content::build_segment(&dir, id, todo, range.clone())) {
-            shared.content.write().unwrap().push(seg);
-        }
-        shared.content_pending.fetch_sub(range.len(), Ordering::Relaxed);
+        let seg = pool.install(|| content::try_build_segment(&dir, id, todo, range)).map_err(|e| {
+            for seg in &built {
+                let _ = std::fs::remove_file(content::seg_path(&dir, seg.id));
+            }
+            std::io::Error::new(e.kind(), format!("content segment {id}: {e}"))
+        })?;
+        built.push(seg);
     }
+    shared.content.write().unwrap().commit(todo, built)?;
+    shared.content_pending.store(0, Ordering::Relaxed);
+    Ok(())
 }
 
 fn full_build(shared: &Shared, event_id: u64) -> Index {
@@ -1018,7 +1086,7 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         std::mem::take(&mut live.trees)
     };
     let n = dirs.len();
-    let _ = shared.content_tx.send((dirs, trees));
+    shared.queue_content((dirs, trees));
     shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
     log(format!(
         "FSEvents lost track of / ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
@@ -1342,7 +1410,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             }
             let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
             trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            shared.queue_content((flat.into_iter().map(|(p, _)| p).collect(), trees));
         }
         // A lazy unit flushes once quiet (or once too old): its folders go
         // through the same fetch-under-read-lock, apply-under-write-lock
@@ -1374,7 +1442,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             }
             let (rec, flat): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, r)| *r);
             trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            shared.queue_content((flat.into_iter().map(|(p, _)| p).collect(), trees));
         } else if !had_dirs {
             // A wake that applied nothing — the floor may still have
             // risen: the watermark catches up to what arrived.
@@ -1637,7 +1705,7 @@ mod tests {
 
     /// An owner over `idx`, for driving the apply loop without a stream
     /// (nothing here calls `watch`).
-    fn owner(d: &Path, idx: Index) -> (Arc<Shared>, Receiver<Vec<fsevents::Event>>) {
+    pub(super) fn owner(d: &Path, idx: Index) -> (Arc<Shared>, Receiver<Vec<fsevents::Event>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctx, crx) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
@@ -1651,6 +1719,7 @@ mod tests {
             content_tx: ctx,
             content_rx: Mutex::new(Some(crx)),
             content_pending: AtomicUsize::new(0),
+            content_error: Mutex::new(None),
             dirty: Default::default(),
             owner: AtomicBool::new(true),
             lock: std::fs::File::create(d.join("daemon.lock")).unwrap(),
@@ -1714,10 +1783,10 @@ mod tests {
     }
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
-    fn above(path: &Path) -> Vec<Listing> {
+    pub(super) fn above(path: &Path) -> Vec<Listing> {
         let comps: Vec<&[u8]> = path.as_os_str().as_bytes().split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let dir = |i: usize, c: &[u8]| {
-            let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
+            let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, mtime_nsec: 0, child: i as u32 + 1 };
             Listing { id: i as u32, names: c.to_vec(), ents: vec![e] }
         };
         let mut ls: Vec<Listing> = comps.iter().enumerate().map(|(i, c)| dir(i, c)).collect();
@@ -1908,3 +1977,6 @@ mod tests {
         assert!(saved.lookup(folder.join("f.txt").as_os_str().as_bytes()).is_some(), "saved before the restoration was applied");
     }
 }
+
+#[cfg(test)]
+mod regression;

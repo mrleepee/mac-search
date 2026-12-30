@@ -48,7 +48,7 @@ fn scan_home(home: &[u8]) -> Vec<Listing> {
         }
     }
     for (i, c) in comps.iter().enumerate() {
-        let ent = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
+        let ent = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, mtime_nsec: 0, child: i as u32 + 1 };
         ls.push(Listing { id: i as u32, names: c.to_vec(), ents: vec![ent] });
     }
     ls
@@ -75,19 +75,21 @@ fn build(home: &str, dir: &Path) {
     let mut c = Content::open(dir.join("content"));
     let wants = content::wants(&live, home.as_bytes(), &[], &[home.as_bytes().to_vec()]);
     let wants_s = t.elapsed().as_secs_f64();
-    let todo = c.diff(wants);
+    let todo = c.prepare(wants);
     let cdir = c.dir.clone();
+    let mut built = Vec::new();
     for range in todo.batches() {
         let id = c.alloc_id();
         if let Some(seg) = pool.install(|| content::build_segment(&cdir, id, &todo, range)) {
-            c.push(seg);
+            built.push(seg);
         }
     }
+    c.commit(&todo, built).unwrap();
     let built_s = t.elapsed().as_secs_f64();
     while let Some(ids) = c.merge_plan() {
         let id = c.alloc_id();
         let Some(seg) = pool.install(|| content::merge(&cdir, id, &c.segments(&ids))) else { break };
-        c.replace(&ids, seg);
+        c.replace(&ids, seg).unwrap();
     }
     let text: usize = c.segs.iter().map(|s| (0..s.ndocs as u32).filter(|&d| !s.is_dead(d) && s.rank()[d as usize] != i8::MIN).count()).sum();
     #[rustfmt::skip]
@@ -128,7 +130,7 @@ fn measure(home: &str, dir: &Path) {
         .unwrap();
     let t = Instant::now();
     let mut c = Content::open(dir.to_path_buf());
-    let todo = c.diff(content::wants(&live, home.as_bytes(), &[], &[home.as_bytes().to_vec()]));
+    let todo = c.prepare(content::wants(&live, home.as_bytes(), &[], &[home.as_bytes().to_vec()]));
     let (mut bytes, mut docs, mut text, mut segs) = (0, 0, 0, 0);
     for range in todo.batches() {
         let id = c.alloc_id();

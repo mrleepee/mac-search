@@ -18,6 +18,8 @@
 //! knows about with the docs we hold, reindex what changed, tombstone what
 //! went away. The first build is just a sync of $HOME.
 
+mod store;
+
 use crate::index::{HDR, as_bytes, fields, header, layout, sec};
 use crate::live::{Live, join};
 use crate::query::{GrepMode, Query, fold};
@@ -45,7 +47,7 @@ const MERGE_CAP: usize = 96 << 20;
 /// The bytes of deleted and replaced files stay under 1/DEAD of the index
 /// (see `Content::merge_plan`).
 const DEAD: usize = 16;
-const MAGIC: &[u8; 8] = b"FSCSEG16";
+const MAGIC: &[u8; 8] = b"FSCSEG17";
 /// Docs per front-coded group of paths (see `Segment::path_off`).
 const PATHS: usize = 16;
 /// A list's offset flag while built: it is a bitset over the segment's
@@ -170,13 +172,14 @@ enum S {
     ByHash,
     BloomOff,
     Bloom,
+    MtimeNsec,
 }
-const NS: usize = 20;
+const NS: usize = 21;
 
 #[rustfmt::skip]
 fn lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> [usize; NS] {
     let (d, c) = (ndocs * 4, nown * 4);
-    [ntri.div_ceil(DICT) * 12, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d, c, c, c * 2, c, c + 4, nwords * 8]
+    [ntri.div_ceil(DICT) * 12, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d, c, c, c * 2, c, c + 4, nwords * 8, d]
 }
 
 impl Segment {
@@ -196,6 +199,7 @@ impl Segment {
     sec!(paths, S::Paths, u8, paths_len);
     sec!(size, S::Size, u32, ndocs);
     sec!(mtime, S::Mtime, u32, ndocs);
+    sec!(mtime_nsec, S::MtimeNsec, u32, ndocs);
     sec!(by_path, S::ByPath, u32, ndocs);
     sec!(rank, S::Rank, i8, ndocs);
     // Doc ids, best-ranked first.
@@ -405,23 +409,28 @@ impl Segment {
         (lo.min(hi)..hi, (hi - lo.min(hi)) as usize == n)
     }
 
-    fn load(dir: &Path, id: u64) -> Option<Segment> {
+    fn load(dir: &Path, id: u64, mut dead: Vec<u64>) -> Option<Segment> {
         let f = std::fs::File::open(seg_path(dir, id)).ok()?;
         let map = std::sync::Arc::new(unsafe { Mmap::map(&f) }.ok()?);
         let [ndocs, ntri, plen, paths_len, nwords, nown, dict_len] = fields(&map, MAGIC)?.map(|v| v as usize);
-        let (off, total) = layout(&lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len));
-        if map.len() < total {
+        if [ndocs, ntri, plen, paths_len, nwords, nown, dict_len].iter().any(|&n| n > u32::MAX as usize) {
             return None;
         }
-        let mut dead = vec![0u64; ndocs.div_ceil(64)];
-        if let Ok(b) = std::fs::read(dead_path(dir, id)) {
-            for (w, c) in dead.iter_mut().zip(b.as_chunks::<8>().0) {
-                *w = u64::from_le_bytes(*c);
-            }
-            // (Bits past the last doc: a corrupt file.)
-            if let Some(w) = dead.last_mut().filter(|_| !ndocs.is_multiple_of(64)) {
-                *w &= (1 << (ndocs % 64)) - 1;
-            }
+        let lengths = lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len);
+        let (off, total) = layout(&lengths);
+        if map.len() != total {
+            return None;
+        }
+        let sections: [&[u8]; NS] = std::array::from_fn(|i| &map[off[i]..off[i] + lengths[i]]);
+        if !crate::snapshot::valid(&map, &sections) {
+            return None;
+        }
+        if !dead.is_empty() && dead.len() != ndocs.div_ceil(64) {
+            return None;
+        }
+        dead.resize(ndocs.div_ceil(64), 0);
+        if let Some(w) = dead.last_mut().filter(|_| !ndocs.is_multiple_of(64)) {
+            *w &= (1 << (ndocs % 64)) - 1;
         }
         let live_docs = ndocs - dead.iter().map(|w| w.count_ones() as usize).sum::<usize>();
         #[rustfmt::skip]
@@ -444,21 +453,10 @@ impl Segment {
         };
         Some(s)
     }
-
-    fn save_dead(&self, dir: &Path) {
-        let bytes: Vec<u8> = self.dead.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let tmp = dead_path(dir, self.id).with_extension("tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(tmp, dead_path(dir, self.id));
-        }
-    }
 }
 
-fn seg_path(dir: &Path, id: u64) -> PathBuf {
+pub(crate) fn seg_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("seg-{id:06}.fsc"))
-}
-fn dead_path(dir: &Path, id: u64) -> PathBuf {
-    dir.join(format!("seg-{id:06}.dead"))
 }
 
 #[inline]
@@ -579,32 +577,6 @@ impl<'a> PathCursor<'a> {
         }
         end
     }
-}
-
-/// A 64-bit hash of a file's bytes: files with the same hash are taken to
-/// hold the same bytes (a million distinct files hold a collision about
-/// once in 37 million indexes). Four multiply-fold lanes, 32 bytes a step.
-fn content_hash(b: &[u8]) -> u64 {
-    #[inline]
-    fn mix(x: u64, y: u64) -> u64 {
-        let m = x as u128 * y as u128;
-        m as u64 ^ (m >> 64) as u64
-    }
-    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x85EB_CA77_C2B2_AE63];
-    let word = |w: &[u8], i: usize| u64::from_le_bytes(w[i * 8..i * 8 + 8].try_into().unwrap());
-    let mut s = [K[0] ^ b.len() as u64, K[1], K[2], K[3] ^ (b.len() as u64).rotate_left(32)];
-    let mut step = |w: &[u8]| {
-        let x = [word(w, 0), word(w, 1), word(w, 2), word(w, 3)];
-        s = [mix(x[0] ^ K[0], x[1] ^ s[0]), mix(x[1] ^ K[1], x[0] ^ s[1]), mix(x[2] ^ K[2], x[3] ^ s[2]), mix(x[3] ^ K[3], x[2] ^ s[3])];
-    };
-    let (blocks, rem) = b.as_chunks::<32>();
-    for w in blocks {
-        step(w);
-    }
-    let mut last = [0u8; 32];
-    last[..rem.len()].copy_from_slice(rem);
-    step(&last);
-    mix(mix(s[0] ^ K[1], s[2] ^ K[2]) ^ s[1], s[3] ^ K[0])
 }
 
 /// A file's distinct trigrams and its end-of-file key into `tri`, and the
@@ -737,14 +709,21 @@ fn symbols(buf: &[u8], out: &mut Vec<u32>) {
     out.extend(keys);
 }
 
+/// Keep subsecond precision for change detection. Query filters and ranking
+/// continue to use whole seconds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp(u32, u32);
+
 /// Paths with size and mtime, all in one buffer: a full sync holds ~500k
 /// of them, and one allocation beats 500k (see `Paths` for big ones).
 #[derive(Default)]
 pub struct Docs {
     buf: Paths,
-    items: Vec<(u32, u32, u64, u32)>,
+    items: Vec<(u32, u32, u64, Stamp)>,
+    // Staged removals become visible only with the replacement documents.
+    removals: Vec<(usize, u32)>,
     /// What builds of these docs share: the contents already indexed (set
-    /// by `diff`; docs from elsewhere are for a new, empty index).
+    /// by `prepare`; docs from elsewhere are for a new, empty index).
     dedup: std::sync::OnceLock<Dedup>,
 }
 
@@ -767,8 +746,14 @@ struct Held {
 
 impl Held {
     fn find(&self, h: u64) -> Option<u32> {
-        let at = |s: S, k: usize| unsafe { (self.map.as_ptr().add(self.off[s as usize]) as *const u32).add(k).read() };
-        let hash = |c: u32| unsafe { (self.map.as_ptr().add(self.off[S::Hash as usize]) as *const u64).add(c as usize).read() };
+        let at = |s: S, k: usize| {
+            let pos = self.off[s as usize] + 4 * k;
+            u32::from_le_bytes(self.map[pos..pos + 4].try_into().unwrap())
+        };
+        let hash = |c: u32| {
+            let pos = self.off[S::Hash as usize] + 8 * c as usize;
+            u64::from_le_bytes(self.map[pos..pos + 8].try_into().unwrap())
+        };
         let (mut lo, mut hi) = (0, self.nown);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -858,7 +843,7 @@ impl std::ops::Deref for Paths {
 }
 
 impl Docs {
-    fn push(&mut self, path: &[u8], size: u64, mtime: u32) {
+    fn push(&mut self, path: &[u8], size: u64, mtime: Stamp) {
         self.items.push((self.buf.len() as u32, path.len() as u32, size, mtime));
         self.buf.push(path);
     }
@@ -910,7 +895,7 @@ const NOT_TEXT: i8 = i8::MIN;
 struct DocMeta<'a> {
     path: std::borrow::Cow<'a, [u8]>,
     size: u64,
-    mtime: u32,
+    mtime: Stamp,
     rank: i8,
     gid: u32,
 }
@@ -958,8 +943,12 @@ struct SplitContent {
 
 /// Build one segment file from docs (any order). Files that turn out not
 /// to be text are recorded with no content; a file whose bytes are already
-/// indexed (this sync, or before it: see `diff`) just names that content.
+/// indexed (this sync, or before it: see `prepare`) just names that content.
 pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<usize>) -> Option<Segment> {
+    try_build_segment(dir, id, docs, range).ok()
+}
+
+pub(crate) fn try_build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<usize>) -> std::io::Result<Segment> {
     use std::io::Read;
     // Docs in runs of 256, a run on one thread with its next 8 files open
     // and their reads started (`open_ahead`): on a cold cache those reads
@@ -1007,7 +996,7 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
                 let holds = if !text {
                     Holds::Nothing
                 } else {
-                    let h = content_hash(&buf);
+                    let h = crate::snapshot::content_hash(&buf);
                     match (buf.len() >= SMALL).then(|| dedup.find(h)).flatten() {
                         Some(g) => Holds::Gid(g),
                         None => {
@@ -1109,17 +1098,21 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
     let seg = write_segment(dir, id, &meta, &own, parts)?;
     // This sync's later builds find these contents.
     dedup.built.lock().unwrap().extend(shared);
-    Some(seg)
+    Ok(seg)
 }
 
 /// Merge segments into one, dropping tombstoned docs and the contents no
 /// live doc (anywhere) holds. Postings stay in order because contents are
 /// renumbered segment by segment.
 pub fn merge(dir: &Path, id: u64, segs: &[&Segment]) -> Option<Segment> {
+    try_merge(dir, id, segs).ok()
+}
+
+pub(crate) fn try_merge(dir: &Path, id: u64, segs: &[&Segment]) -> std::io::Result<Segment> {
     let mut meta = Vec::new();
     for s in segs {
         for (i, path) in s.all_paths().enumerate().filter(|&(i, _)| !s.is_dead(i as u32)) {
-            let (size, mtime, rank, gid) = (s.size()[i] as u64, s.mtime()[i], s.rank()[i], s.doc_gid()[i]);
+            let (size, mtime, rank, gid) = (s.size()[i] as u64, Stamp(s.mtime()[i], s.mtime_nsec()[i]), s.rank()[i], s.doc_gid()[i]);
             meta.push(DocMeta { path: path.into(), size, mtime, rank, gid });
         }
     }
@@ -1231,9 +1224,9 @@ impl Postings {
 
 /// Write the segment file: docs, own contents, and their postings in runs
 /// of keys (ascending).
-fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'_>], parts: Vec<Postings>) -> Option<Segment> {
+fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'_>], parts: Vec<Postings>) -> std::io::Result<Segment> {
     if docs.is_empty() && own.is_empty() {
-        return None;
+        return Err(std::io::Error::other("empty segment"));
     }
     let (ndocs, nown) = (docs.len(), own.len());
     // The posting lists' dictionary, in blocks of DICT (see `Segment::dict`).
@@ -1266,12 +1259,13 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
     }
     // (Docs are files of at most MAX_FILE bytes.)
     let size: Vec<u32> = docs.iter().map(|d| d.size as u32).collect();
-    let mtime: Vec<u32> = docs.iter().map(|d| d.mtime).collect();
+    let mtime: Vec<u32> = docs.iter().map(|d| d.mtime.0).collect();
+    let mtime_nsec: Vec<u32> = docs.iter().map(|d| d.mtime.1).collect();
     let rank: Vec<i8> = docs.iter().map(|d| d.rank).collect();
     let mut by_path: Vec<u32> = (0..ndocs as u32).collect();
     by_path.sort_by(|&a, &b| docs[a as usize].path.cmp(&docs[b as usize].path));
     let mut by_rank: Vec<u32> = (0..ndocs as u32).collect();
-    by_rank.sort_by_key(|&d| (rank_key(docs[d as usize].rank, docs[d as usize].mtime), d));
+    by_rank.sort_by_key(|&d| (rank_key(docs[d as usize].rank, docs[d as usize].mtime.0), d));
     let doc_gid: Vec<u32> = docs.iter().map(|d| d.gid).collect();
     let rank_gid: Vec<u32> = by_rank.iter().map(|&d| doc_gid[d as usize]).collect();
     let mut by_gid: Vec<u32> = (0..ndocs as u32).collect();
@@ -1290,7 +1284,7 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
 
     let (off, _) = layout(&lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()));
     let fields = [ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()].map(|v| v as u64);
-    let hdr = header(MAGIC, &fields);
+    let mut hdr = header(MAGIC, &fields);
     let sections: [&[u8]; NS] = [
         as_bytes(&idx),
         &dict,
@@ -1312,7 +1306,9 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
         as_bytes(&by_hash),
         as_bytes(&bloom_off),
         as_bytes(&blooms),
+        as_bytes(&mtime_nsec),
     ];
+    crate::snapshot::seal(&mut hdr, &sections);
     let p = seg_path(dir, id);
     let tmp = p.with_extension("tmp");
     let write = || -> std::io::Result<()> {
@@ -1325,11 +1321,16 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
             at = off[k] + sec.len();
         }
         f.write_all(&vec![0u8; ((at + 63) & !63) - at])?;
-        f.flush()
+        f.flush()?;
+        f.get_ref().sync_all()
     };
-    write().ok()?;
-    std::fs::rename(&tmp, &p).ok()?;
-    Segment::load(dir, id)
+    write().and_then(|()| std::fs::rename(&tmp, &p)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Segment::load(dir, id, Vec::new()).ok_or_else(|| {
+        let _ = std::fs::remove_file(p);
+        std::io::Error::other("could not verify staged segment")
+    })
 }
 
 /// Should this file be in the content index? (Resolves its folders from the
@@ -1438,17 +1439,17 @@ pub fn in_scope(path: &[u8], home: &[u8]) -> bool {
 }
 
 /// A path's (kind, size, mtime) on disk.
-fn on_disk(path: &[u8]) -> Option<(u8, u64, u32)> {
-    crate::live::lstat(path).map(|o| (o.kind, o.size, o.mtime))
+fn on_disk(path: &[u8]) -> Option<(u8, u64, Stamp)> {
+    crate::live::lstat(path).map(|o| (o.kind, o.size, Stamp(o.mtime, o.mtime_nsec)))
 }
 
 /// A path's (kind, size, mtime) as the name index has it.
-fn in_index(live: &Live, path: &[u8]) -> Option<(u8, u64, u32)> {
+fn in_index(live: &Live, path: &[u8]) -> Option<(u8, u64, Stamp)> {
     if let Some(o) = live.over.get(path) {
-        return Some((o.kind, o.size, o.mtime));
+        return Some((o.kind, o.size, Stamp(o.mtime, o.mtime_nsec)));
     }
     let i = live.base.lookup(path).filter(|&e| !live.is_dead(e))? as usize;
-    Some((live.base.kind(i), live.base.size_of(i), live.base.mtime(i)))
+    Some((live.base.kind(i), live.base.size_of(i), Stamp(live.base.mtime(i), live.base.mtime_nsec()[i])))
 }
 
 /// The user's own folders never to grep inside (their names stay findable,
@@ -1480,11 +1481,11 @@ fn skip_list(home: &[u8]) -> Vec<Vec<u8>> {
 
 /// Ignore files parsed so far, by path, with the (size, mtime) they were
 /// read at; and the repo roots seen, as their `.git` with no globs.
-type Parsed = HashMap<Vec<u8>, (u64, u32, Option<Arc<Globs>>)>;
+type Parsed = HashMap<Vec<u8>, (u64, Stamp, Option<Arc<Globs>>)>;
 static PARSED: std::sync::LazyLock<Mutex<Parsed>> = std::sync::LazyLock::new(Default::default);
 
 /// A path's (kind, size, mtime) in the name index (or on disk), if there.
-type Look<'a> = &'a dyn Fn(&[u8]) -> Option<(u8, u64, u32)>;
+type Look<'a> = &'a dyn Fn(&[u8]) -> Option<(u8, u64, Stamp)>;
 
 /// Decides which folders and files the content index takes. In a git repo,
 /// the files git doesn't ignore (as ripgrep and fff read .gitignore,
@@ -1606,7 +1607,7 @@ impl<'a> Scope<'a> {
             return up;
         }
         let root = git.map(|(kind, ..)| {
-            PARSED.lock().unwrap().insert(join(dir, b".git"), (0, 0, None));
+            PARSED.lock().unwrap().insert(join(dir, b".git"), (0, Stamp(0, 0), None));
             git_dir(dir, kind).and_then(|g| self.globs(&join(&g, b"info/exclude")))
         });
         let rules = Rules { dir: join(dir, b""), gitignore, ignore, root, up: up.rules };
@@ -1667,10 +1668,10 @@ impl<'a> Scope<'a> {
         want.buf = Paths::exactly(bytes + over.iter().map(|(k, _)| k.len()).sum::<usize>());
         for i in picked {
             path(i, &mut p);
-            want.push(&p, idx.size_of(i), idx.mtime(i));
+            want.push(&p, idx.size_of(i), Stamp(idx.mtime(i), idx.mtime_nsec()[i]));
         }
         for (k, o) in over {
-            want.push(k, o.size, o.mtime);
+            want.push(k, o.size, Stamp(o.mtime, o.mtime_nsec));
         }
         want
     }
@@ -2092,9 +2093,14 @@ impl Content {
     /// Open the segments the manifest lists, without touching anything: the
     /// view of an engine that follows another process's index.
     pub fn open_shared(dir: PathBuf) -> Content {
-        let manifest: Vec<u64> =
-            std::fs::read_to_string(dir.join("manifest")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        let segs: Vec<Segment> = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+        Self::try_open_shared(&dir).unwrap_or_else(|| Self::from_segments(dir, Vec::new()))
+    }
+
+    pub(crate) fn try_open_shared(dir: &Path) -> Option<Self> {
+        store::load(dir).map(|segs| Self::from_segments(dir.to_path_buf(), segs))
+    }
+
+    fn from_segments(dir: PathBuf, segs: Vec<Segment>) -> Self {
         let next_id = segs.iter().map(|s| s.id + 1).max().unwrap_or(1);
         #[rustfmt::skip]
         let mut c = Content { dir, segs, next_id, gids: Vec::new(), base: Vec::new(), blocks: Vec::new(), copies: Vec::new(), users: Vec::new(), sources: Vec::new() };
@@ -2106,13 +2112,20 @@ impl Content {
     pub fn open(dir: PathBuf) -> Content {
         std::fs::create_dir_all(&dir).ok();
         USER_SKIPS.lock().unwrap().0 = dir.parent().map(|d| d.join(SKIP_LIST));
-        let c = Content::open_shared(dir);
-        // Anything not loaded (old format, crashed build) is garbage.
-        let keep: Vec<String> = c.segs.iter().flat_map(|s| [format!("seg-{:06}.fsc", s.id), format!("seg-{:06}.dead", s.id)]).collect();
-        for e in std::fs::read_dir(&c.dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("seg-") && !keep.contains(&name) {
-                let _ = std::fs::remove_file(e.path());
+        let loaded = Self::try_open_shared(&dir);
+        let clean = loaded.is_some();
+        let mut c = loaded.unwrap_or_else(|| Self::from_segments(dir, Vec::new()));
+        // Never reclaim on a failed manifest read. A rebuild must also
+        // allocate fresh IDs, so a failed write cannot replace a live file.
+        for entry in std::fs::read_dir(&c.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("seg-")) else { continue };
+            let Some((id, ext)) = rest.split_once('.') else { continue };
+            let Ok(id) = id.parse::<u64>() else { continue };
+            if clean && matches!(ext, "fsc" | "tmp" | "dead") && (ext != "fsc" || !c.segs.iter().any(|s| s.id == id)) {
+                let _ = std::fs::remove_file(entry.path());
+            } else if ext == "fsc" && id < u64::MAX - 1 {
+                c.next_id = c.next_id.max(id + 1);
             }
         }
         c
@@ -2243,14 +2256,6 @@ impl Content {
         }
     }
 
-    fn save_manifest(&self) {
-        let s: String = self.segs.iter().map(|s| format!("{}\n", s.id)).collect();
-        let tmp = self.dir.join("manifest.tmp");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(tmp, self.dir.join("manifest"));
-        }
-    }
-
     pub fn docs(&self) -> usize {
         self.segs.iter().map(|s| s.live_docs).sum()
     }
@@ -2259,18 +2264,15 @@ impl Content {
         self.segs.iter().map(|s| s.map.len()).sum()
     }
 
-    /// Diff what the name index wants (from `wanted`, per dir) against the
-    /// docs we hold: tombstone what changed or went away, return what needs
-    /// (re)indexing. Cheap; the caller builds segments off-lock.
-    pub fn diff(&mut self, wants: Vec<(Vec<u8>, bool, Docs)>) -> Docs {
+    /// Plan one atomic update. Build the returned batches off-lock, then
+    /// commit all of them together. Only the content worker may publish.
+    pub fn prepare(&self, wants: Vec<(Vec<u8>, bool, Docs)>) -> Docs {
         let mut todo = Docs::default();
-        let mut touched = vec![false; self.segs.len()];
-        let mut killed = Vec::new();
         let gids = &self.gids;
         for (dir, recursive, want) in wants {
             let mut held = vec![false; want.len()];
             let lo = join(&dir, b"");
-            for (si, s) in self.segs.iter_mut().enumerate() {
+            for (si, s) in self.segs.iter().enumerate() {
                 let ids = if recursive { s.with_prefix(&lo).collect::<Vec<_>>() } else { s.direct_children(&lo) };
                 for d in ids {
                     let (i, g) = (d as usize, s.doc_gid()[d as usize]);
@@ -2278,17 +2280,12 @@ impl Content {
                         // (A doc whose content is gone is indexed again.)
                         Some(k)
                             if want.items[k].2 == s.size()[i] as u64
-                                && want.items[k].3 == s.mtime()[i]
+                                && want.items[k].3 == Stamp(s.mtime()[i], s.mtime_nsec()[i])
                                 && (g == NONE || content_of(gids, g).is_some()) =>
                         {
                             held[k] = true
                         }
-                        _ => {
-                            if s.kill(d) {
-                                touched[si] = true;
-                                killed.push(g);
-                            }
-                        }
+                        _ => todo.removals.push((si, d)),
                     }
                 }
             }
@@ -2298,23 +2295,6 @@ impl Content {
                     todo.push(want.path(i), size, mtime);
                 }
             }
-        }
-        for g in killed {
-            if let Some((a, c)) = self.content_of(g) {
-                self.segs[a].refs.sub(c as usize);
-            }
-        }
-        for (s, t) in self.segs.iter().zip(&touched) {
-            if *t {
-                s.save_dead(&self.dir);
-            }
-        }
-        // A segment goes once no live doc is in it and none holds its contents.
-        let empty: Vec<u64> = self.segs.iter().filter(|s| s.live_docs == 0 && s.live_own() == 0).map(|s| s.id).collect();
-        if !empty.is_empty() {
-            self.drop_segments(&empty);
-            self.link();
-            self.save_manifest();
         }
         todo.sort();
         if !todo.is_empty() {
@@ -2364,18 +2344,6 @@ impl Content {
         self.next_id - 1
     }
 
-    pub fn push(&mut self, seg: Segment) {
-        let si = self.segs.len() as u32;
-        self.gids.extend(seg.runs.iter().map(|&(c, g, n)| (g, n, si, c)));
-        self.gids.sort_unstable();
-        self.segs.push(seg);
-        self.copies.push(Copies::default());
-        self.users.push(Vec::new());
-        self.sources.push(Vec::new());
-        self.link_docs(self.segs.len() - 1);
-        self.save_manifest();
-    }
-
     /// The segments to merge into one next (ids), if any. First, once the
     /// bytes of deleted and replaced files (see `Segment::dead_bytes`) pass
     /// 1/DEAD of the index, the segment with the largest dead share is
@@ -2409,26 +2377,6 @@ impl Content {
 
     pub fn segments(&self, ids: &[u64]) -> Vec<&Segment> {
         self.segs.iter().filter(|s| ids.contains(&s.id)).collect()
-    }
-
-    /// Swap merged segments for their replacement, where the first of them
-    /// was (a rewritten segment keeps its place in the ranking's tie order).
-    /// Only the content worker writes, so nothing was tombstoned while the
-    /// merge ran.
-    pub fn replace(&mut self, ids: &[u64], seg: Segment) {
-        let at = self.segs.iter().position(|s| ids.contains(&s.id)).unwrap_or(self.segs.len());
-        self.drop_segments(ids);
-        self.segs.insert(at, seg);
-        self.link();
-        self.save_manifest();
-    }
-
-    fn drop_segments(&mut self, ids: &[u64]) {
-        self.segs.retain(|s| !ids.contains(&s.id));
-        for id in ids {
-            let _ = std::fs::remove_file(seg_path(&self.dir, *id));
-            let _ = std::fs::remove_file(dead_path(&self.dir, *id));
-        }
     }
 
     /// Candidate docs for a pattern, filtered by the name query: in groups
@@ -2818,7 +2766,7 @@ impl Content {
             let ids = if recursive { s.with_prefix(&lo).collect::<Vec<_>>() } else { s.direct_children(&lo) };
             for d in ids {
                 if let Some(k) = want.find(&s.path(d))
-                    && (want.items[k].2, want.items[k].3) == (s.size()[d as usize] as u64, s.mtime()[d as usize])
+                    && (want.items[k].2, want.items[k].3) == (s.size()[d as usize] as u64, Stamp(s.mtime()[d as usize], s.mtime_nsec()[d as usize]))
                 {
                     held[k] = true;
                 }
@@ -2850,7 +2798,7 @@ impl Dirty {
                 .unheld(&dir, recursive, &want)
                 .into_iter()
                 .take(DIRTY_MAX)
-                .map(|k| (want.path(k).to_vec(), want.items[k].2, want.items[k].3))
+                .map(|k| (want.path(k).to_vec(), want.items[k].2, want.items[k].3.0))
                 .collect();
             if files.is_empty() {
                 m.remove(&(dir, recursive));
@@ -3267,8 +3215,8 @@ pub fn grep_unindexed(g: &Grep, mut docs: Docs, filt: &Query) -> GrepResult {
     let mut order: Vec<(u64, u32)> = (0..docs.len())
         .filter_map(|i| {
             let (p, (_, _, size, mtime)) = (docs.path(i), docs.items[i]);
-            filt.match_path(p, KIND_FILE, size, mtime)?;
-            Some((rank_key(doc_rank(p), mtime), i as u32))
+            filt.match_path(p, KIND_FILE, size, mtime.0)?;
+            Some((rank_key(doc_rank(p), mtime.0), i as u32))
         })
         .collect();
     order.sort_unstable();
@@ -4759,12 +4707,12 @@ mod tests {
             let dir = |id: u32, name: &[u8], child: u32| Listing {
                 id,
                 names: name.to_vec(),
-                ents: vec![RawEnt { name_off: 0, name_len: name.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child }],
+                ents: vec![RawEnt { name_off: 0, name_len: name.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, mtime_nsec: 0, child }],
             };
             let names = b"empty.txtfull.txt".to_vec();
             let ents = vec![
-                RawEnt { name_off: 0, name_len: 9, kind: KIND_FILE, size, mtime: 1, child: crate::walk::NONE },
-                RawEnt { name_off: 9, name_len: 8, kind: KIND_FILE, size: 3, mtime: 1, child: crate::walk::NONE },
+                RawEnt { name_off: 0, name_len: 9, kind: KIND_FILE, size, mtime: 1, mtime_nsec: 0, child: crate::walk::NONE },
+                RawEnt { name_off: 9, name_len: 8, kind: KIND_FILE, size: 3, mtime: 1, mtime_nsec: 0, child: crate::walk::NONE },
             ];
             let idx = crate::index::Index::build(vec![dir(0, b"t", 1), dir(1, b"d", 2), Listing { id: 2, names, ents }], 0, 0, b"/t/d");
             let live = Live::new(idx);
@@ -4789,10 +4737,10 @@ mod tests {
         let p = d.join("grew.txt");
         std::fs::write(&p, "needle\n").unwrap();
         let mut docs = Docs::default();
-        docs.push(p.as_os_str().as_bytes(), 0, 1);
+        docs.push(p.as_os_str().as_bytes(), 0, Stamp(1, 0));
         let mut c = Content::open(d.join("idx"));
         let id = c.alloc_id();
-        c.push(build_segment(&c.dir, id, &docs, 0..1).unwrap());
+        c.push(build_segment(&c.dir, id, &docs, 0..1).unwrap()).unwrap();
         let mut g = Grep::new("needle", GrepMode::Literal).unwrap();
         g.budget = None;
         let found = c.search(&g, &Query::parse("", "/h").unwrap()).files.len();
@@ -4823,12 +4771,12 @@ mod tests {
         for (name, text) in [("b.txt", "dear ÉMILE\n"), ("c.txt", "a key for émile\n"), ("d.txt", "none\n")] {
             let p = d.join(name);
             std::fs::write(&p, text).unwrap();
-            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, Stamp(1, 0));
         }
         docs.sort();
         let mut c = Content::open(d.join("idx"));
         let id = c.alloc_id();
-        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap()).unwrap();
         let found = |pattern: &str, mode: GrepMode| {
             let mut g = Grep::new(pattern, mode).unwrap();
             g.budget = None;
@@ -4849,7 +4797,7 @@ mod tests {
     /// whose name home's starts with (/Users/m for /Users/me) does not.
     #[test]
     fn trees_above_home() {
-        let dir = |off, len, child| RawEnt { name_off: off, name_len: len, kind: KIND_DIR, size: 0, mtime: 0, child };
+        let dir = |off, len, child| RawEnt { name_off: off, name_len: len, kind: KIND_DIR, size: 0, mtime: 0, mtime_nsec: 0, child };
         let ls = vec![
             Listing { id: 0, names: b"Users".to_vec(), ents: vec![dir(0, 5, 1)] },
             Listing { id: 1, names: b"mme".to_vec(), ents: vec![dir(0, 1, 2), dir(1, 2, 3)] },
@@ -4864,8 +4812,7 @@ mod tests {
         }
     }
 
-    /// Bits past the last doc in a `.dead` file (it is only ever written
-    /// whole, so a corrupt one) are not counted as dead docs.
+    /// Ignore trailing tombstone bits outside the segment.
     #[test]
     fn dead_bits_past_the_docs() {
         let d = std::env::temp_dir().join(format!("fsearch-dead-{}", std::process::id()));
@@ -4874,11 +4821,10 @@ mod tests {
         let p = d.join("a.txt");
         std::fs::write(&p, "text\n").unwrap();
         let mut docs = Docs::default();
-        docs.push(p.as_os_str().as_bytes(), 5, 1);
+        docs.push(p.as_os_str().as_bytes(), 5, Stamp(1, 0));
         let seg = build_segment(&d, 1, &docs, 0..1).unwrap();
         assert_eq!(seg.live_docs, 1);
-        std::fs::write(dead_path(&d, 1), u64::MAX.to_le_bytes()).unwrap();
-        let seg = Segment::load(&d, 1);
+        let seg = Segment::load(&d, 1, vec![u64::MAX]);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(seg.unwrap().live_docs, 0);
     }

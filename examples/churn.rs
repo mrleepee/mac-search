@@ -160,15 +160,17 @@ fn grep(c: &Content, q: &str, home: &Path) -> Vec<(Vec<u8>, Vec<(usize, String)>
 
 /// One content sync, as the content worker runs it.
 fn sync(c: &mut Content, live: &Live, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>], st: &mut Stats) {
-    let todo = c.diff(content::wants(live, home, dirs, trees));
+    let todo = c.prepare(content::wants(live, home, dirs, trees));
     let t = Instant::now();
+    let mut built = Vec::new();
     for range in todo.batches() {
         let id = c.alloc_id();
         if let Some(seg) = content::build_segment(&c.dir, id, &todo, range) {
             st.built += seg_bytes(&c.dir, id);
-            c.push(seg);
+            built.push(seg);
         }
     }
+    c.commit(&todo, built).unwrap();
     st.build_s += t.elapsed().as_secs_f64();
     while let Some(ids) = c.merge_plan() {
         let (id, t) = (c.alloc_id(), Instant::now());
@@ -176,7 +178,7 @@ fn sync(c: &mut Content, live: &Live, home: &[u8], dirs: &[Vec<u8>], trees: &[Ve
         st.merged += seg_bytes(&c.dir, id);
         st.merge_s += t.elapsed().as_secs_f64();
         st.merges += 1;
-        c.replace(&ids, seg);
+        c.replace(&ids, seg).unwrap();
     }
 }
 

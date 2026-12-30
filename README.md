@@ -1,22 +1,45 @@
-# FSearch
+# Mac Search
+
+Mac Search is an independent fork of [FSearch 0.2.2](https://github.com/noahdunnagan/fsearch/tree/4bc11cef48db33c45cff6578037cadb3a22bdd91)
+by Noah Dunnagan, distributed under the [MIT licence](LICENSE).
+The command and Rust crate are still named `fsearch`. See the
+[roadmap](docs/private-agent-search.md) for the planned native menu-bar app,
+Apple Mail search and privacy controls for coding agents.
 
 Whole-disk file search for macOS: names in about 0.1 ms, typo-tolerant,
 plus indexed search inside files. A CLI with a small daemon, a Rust crate,
 or an MCP server for coding agents.
 
 ```
-cargo build --release && ./target/release/fsearch install   # -> ~/.local/bin/fsearch
+cargo build --release --locked && ./target/release/fsearch install   # -> ~/.local/bin/fsearch
 fsearch fsearch main              # find files by name
 fsearch 'ext:rs grep:apply_dir'   # search inside files
 ```
 
-Or skip the Rust toolchain with a release build for Apple Silicon:
+## Upgrading from 0.2.2
 
-```
-curl -L https://github.com/noahdunnagan/fsearch/releases/latest/download/fsearch-aarch64-apple-darwin.tar.gz | tar xz && ./fsearch install
-```
+This checkout changes both index formats. Upgrade the daemon and any
+embedded clients together. The next owner rebuilds the local indexes
+automatically. Allow time and disk space for a fresh crawl. Existing file
+and JSON query timestamps still use seconds. Internally the indexes also
+store nanoseconds to distinguish rapid edits of equal size.
+
+If a content write fails, `fsearch status` reports `content_error`.
+Searches can fall back to scanning while the worker retries automatically,
+with a delay that grows from one second to one minute. A successful retry
+clears the error.
+
+For Rust callers using the low-level APIs, initialise `RawEnt::mtime_nsec`
+with the subsecond part of the modification time. `Content::prepare`
+replaces `Content::diff`. Build all planned batches and call
+`Content::commit` once, even for deletions alone. Discard a failed plan
+and prepare again. Handle the results of `push`, `commit` and `replace`.
+See [the snapshot example](examples/snap.rs) for the full sequence.
 
 ## Speed
+
+These historical figures predate the index format and integrity checks
+described above.
 
 M4 Mac mini, a home holding the Linux or the Chromium source tree, vs the
 previous version (b88f4e9). Medians; Linux / Chromium.

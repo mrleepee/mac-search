@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"FSIDX014";
+const MAGIC: &[u8; 8] = b"FSIDX015";
 
 #[derive(Clone, Copy)]
 enum Sec {
@@ -50,12 +50,13 @@ enum Sec {
     NameExt,
     Exts,
     Zones,
+    MtimeNsec,
 }
-const NSEC: usize = 24;
+const NSEC: usize = 25;
 #[rustfmt::skip]
 const SEC_NAMES: [&str; NSEC] = [
     "NameBits", "NameBase", "NameOff", "Names", "EntName", "Kind", "Parent", "ParentRank", "ParentMap", "Size", "Mtime", "DirEntry",
-    "DirStart", "DirLen", "DirEnd", "DirPrior", "DirParent", "NameEntsOff", "NameEnts", "NamePrior", "NameInfo", "NameExt", "Exts", "Zones",
+    "DirStart", "DirLen", "DirEnd", "DirPrior", "DirParent", "NameEntsOff", "NameEnts", "NamePrior", "NameInfo", "NameExt", "Exts", "Zones", "MtimeNsec",
 ];
 
 pub struct Index {
@@ -306,7 +307,11 @@ pub struct MemoPlan {
 macro_rules! sec {
     ($name:ident, $s:expr, $t:ty, $len:ident) => {
         pub fn $name(&self) -> &[$t] {
-            unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.off[$s as usize]) as *const $t, self.$len) }
+            let bytes = &self.map[self.off[$s as usize]..];
+            assert!(self.$len <= bytes.len() / std::mem::size_of::<$t>());
+            // All sections are 64-byte aligned. Section types are plain
+            // integers or repr(C) groups of integers with no invalid patterns.
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<$t>(), self.$len) }
         }
     };
 }
@@ -352,6 +357,7 @@ impl Index {
     // Entry i's size as `enc_size` has it (see `size_of`), and mtime.
     runs!(size_raw, Sec::Size);
     runs!(mtime, Sec::Mtime);
+    sec!(mtime_nsec, Sec::MtimeNsec, u32, n);
 
     // Which entries start a block of children (bit i % 64 of word i / 64;
     // entry 0, the root, counts as one), and per word the starts before it.
@@ -536,12 +542,19 @@ impl Index {
 
     #[inline]
     fn bits(&self, s: Sec, w: u32) -> Bits<'_> {
-        Bits { p: &self.map[self.off[s as usize]..], w }
+        let len = match s {
+            Sec::ParentMap => self.blocks,
+            Sec::NameEntsOff => self.u1,
+            _ => self.n,
+        };
+        let start = self.off[s as usize];
+        Bits { p: &self.map[start..self.off[s as usize + 1]], w, len }
     }
 
     #[inline]
     fn runs(&self, s: Sec) -> Runs<'_> {
-        Runs(&self.map[self.off[s as usize]..])
+        let len = if matches!(s, Sec::Size | Sec::Mtime) { self.n } else { self.d };
+        Runs(&self.map[self.off[s as usize]..self.off[s as usize + 1]], len)
     }
 
     /// Each section's name and bytes.
@@ -691,6 +704,7 @@ impl Index {
         let mut parent = vec![0u32; n_max];
         let mut enc = vec![0u32; n_max]; // sizes as stored (`enc_size`)
         let mut mtime = vec![0u32; n_max];
+        let mut mtime_nsec = vec![0u32; n_max];
         let mut names = Vec::with_capacity(names_max);
         kind[0] = KIND_DIR;
         let mut pos = 1usize;
@@ -710,6 +724,7 @@ impl Index {
                 kind[pos] = r.kind;
                 enc[pos] = enc_size(r.size);
                 mtime[pos] = r.mtime;
+                mtime_nsec[pos] = r.mtime_nsec;
                 parent[pos] = e; // entry index for now, converted below
                 if let Some(&li) = by_id.get(r.child as usize).filter(|&&li| li != NONE) {
                     kids.push((pos as u32, li));
@@ -863,7 +878,8 @@ impl Index {
         put_runs(&mut m[at(Sec::Size)], &enc, &shapes[0]);
         put_runs(&mut m[at(Sec::Mtime)], &mtime[..n], &shapes[1]);
         put(&mut m[at(Sec::Zones)], as_bytes(&zones(&kind[..n], &enc, &mtime[..n])));
-        drop((kind, enc, mtime));
+        put(&mut m[at(Sec::MtimeNsec)], as_bytes(&mtime_nsec[..n]));
+        drop((kind, enc, mtime, mtime_nsec));
         put_runs(&mut m[at(Sec::DirEntry)], &dir_entry, &shapes[2]);
         put_runs(&mut m[at(Sec::DirStart)], &dir_start, &shapes[3]);
         put_runs(&mut m[at(Sec::DirLen)], &dir_len, &shapes[4]);
@@ -898,9 +914,22 @@ impl Index {
         let f = fields::<15>(&map, MAGIC)?.map(|v| v as usize);
         let [n, d, u, names_len, event_id, synced_at, blocks, name_shift, ..] = f;
         let run_words: [usize; 7] = f[8..].try_into().unwrap();
+        if n == 0
+            || n >= u32::MAX as usize
+            || d == 0
+            || u == 0
+            || d > n
+            || u > n
+            || blocks > d + 1
+            || name_shift > 5
+            || names_len > u32::MAX as usize
+            || run_words.iter().any(|&v| v > u32::MAX as usize)
+        {
+            return None;
+        }
         let (off, total) = layout(&section_lens(n, d, u, names_len, blocks, name_shift, run_words));
         let words = u.div_ceil(64);
-        if map.len() < total {
+        if map.len() != total {
             return None;
         }
         Some(Index {
@@ -936,6 +965,7 @@ impl Index {
         // The header with the current event id (the rest as built).
         let mut h = self.map[..HDR].to_vec();
         h[8 + 4 * 8..][..16].copy_from_slice(&[self.event_id.to_le_bytes(), (self.synced_at as u64).to_le_bytes()].concat());
+        crate::snapshot::seal(&mut h, &[&self.map[HDR..]]);
         f.write_all(&h)?;
         f.write_all(&self.map[HDR..])?;
         f.sync_data()?;
@@ -952,7 +982,11 @@ impl Index {
 
     pub fn load(path: &Path) -> Option<Index> {
         let f = std::fs::File::open(path).ok()?;
-        Index::from_map(unsafe { Mmap::map(&f) }.ok()?)
+        let map = unsafe { Mmap::map(&f) }.ok()?;
+        if !crate::snapshot::valid(&map, &[map.get(HDR..)?]) {
+            return None;
+        }
+        Index::from_map(map)
     }
 
     pub fn bytes(&self) -> usize {
@@ -1094,7 +1128,7 @@ fn section_lens(n: usize, d: usize, u: usize, names_len: usize, blocks: usize, s
     [
         u.div_ceil(64) * NBITMAPS * 8, (u + 1).div_ceil(1 << shift) * 4, (u + 1) * 2, names_len, bits_len(n, width(u)), bits_len(n, 4),
         n64 * 8, n64 * 4, bits_len(blocks, width(d)), runs(n, w[0]), runs(n, w[1]), runs(d, w[2]), runs(d, w[3]), runs(d, w[4]),
-        runs(d, w[5]), d, runs(d, w[6]), bits_len(u + 1, width(n + 1)), bits_len(n, width(n)), u, u * 4, u, 256 * 16, z,
+        runs(d, w[5]), d, runs(d, w[6]), bits_len(u + 1, width(n + 1)), bits_len(n, width(n)), u, u * 4, u, 256 * 16, z, n * 4,
     ]
 }
 
@@ -1120,11 +1154,13 @@ fn width(n: usize) -> u32 {
 pub struct Bits<'a> {
     p: &'a [u8],
     w: u32,
+    len: usize,
 }
 
 impl Bits<'_> {
     #[inline(always)]
     pub fn get(self, i: usize) -> u32 {
+        assert!(i < self.len, "packed index out of bounds");
         read(self.p, i * self.w as usize, self.w)
     }
 }
@@ -1133,9 +1169,7 @@ impl Bits<'_> {
 /// values end 8 bytes past their last one).
 #[inline(always)]
 fn word(p: &[u8], at: usize) -> u64 {
-    debug_assert!(at + 8 <= p.len());
-    // Unchecked: the hot loops read several values an entry.
-    u64::from_le(unsafe { p.as_ptr().add(at).cast::<u64>().read_unaligned() })
+    u64::from_le_bytes(p[at..][..8].try_into().unwrap())
 }
 
 /// The `w`-bit value at bit `b` of `p`.
@@ -1162,11 +1196,12 @@ fn put_bits(out: &mut [u8], v: impl Iterator<Item = u32>, w: u32) {
 /// w words. In front, per run, its minimum and first word (u32s), and one
 /// more pair whose word ends the last run.
 #[derive(Clone, Copy)]
-pub struct Runs<'a>(&'a [u8]);
+pub struct Runs<'a>(&'a [u8], usize);
 
 impl Runs<'_> {
     #[inline(always)]
     pub fn get(self, i: usize) -> u32 {
+        assert!(i < self.1, "run index out of bounds");
         let (lo, s, w) = self.run(i / 64);
         lo + read(self.0, s * 64 + i % 64 * w as usize, w)
     }
@@ -1397,11 +1432,26 @@ mod tests {
     /// A path 300 folders deep keeps its top folders.
     #[test]
     fn deep_path() {
-        let ent = |kind, child| RawEnt { name_off: 0, name_len: 1, kind, size: 0, mtime: 0, child };
+        let ent = |kind, child| RawEnt { name_off: 0, name_len: 1, kind, size: 0, mtime: 0, mtime_nsec: 0, child };
         let ls = (0..=300).map(|i| Listing { id: i, names: b"d".to_vec(), ents: vec![if i < 300 { ent(KIND_DIR, i + 1) } else { ent(0, NONE) }] });
         let idx = Index::build(ls.collect(), 0, 0, b"/h");
         let mut p = Vec::new();
         idx.path(idx.n - 1, &mut p);
         assert_eq!(p, b"/d".repeat(301));
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    #[test]
+    fn packed_access_checks_logical_limits_even_in_release() {
+        let idx = Index::build(vec![Listing::default()], 0, 0, b"/h");
+        for i in [idx.n, usize::MAX] {
+            assert!(std::panic::catch_unwind(|| idx.ent_names().get(i)).is_err());
+            assert!(std::panic::catch_unwind(|| idx.kind(i)).is_err());
+            assert!(std::panic::catch_unwind(|| idx.mtime(i)).is_err());
+            assert!(std::panic::catch_unwind(|| idx.dir_entries().get(i)).is_err());
+        }
     }
 }

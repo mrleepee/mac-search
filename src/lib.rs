@@ -10,6 +10,7 @@ mod fsevents;
 pub mod index;
 pub mod live;
 pub mod query;
+mod snapshot;
 pub mod walk;
 
 pub use content::{Case, FileMatches, Grep, GrepResult, Hit};
