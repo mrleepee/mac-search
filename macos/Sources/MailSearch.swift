@@ -4,6 +4,9 @@ extension String {
     var folded: String {
         folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
+    /// At most `count` Unicode scalars. Counting characters would not bound the
+    /// size, since one character can carry any number of combining marks.
+    func capped(_ count: Int) -> String { String(unicodeScalars.prefix(count)) }
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
@@ -14,6 +17,9 @@ struct Letter: Identifiable, Sendable {
     let sent: Date?
     let from, to, subject, body, account, mailbox: String
     let attachments: [String]
+    /// The start of the body, short enough to lay out at once.
+    let preview: String
+    let shortened: Bool
     /// Body text near the first match, for the result list.
     var snippet = ""
 
@@ -24,23 +30,26 @@ struct Letter: Identifiable, Sendable {
         self.id = id
         self.messageID = messageID
         self.sent = sent
-        self.from = from
-        self.to = to
-        self.subject = subject.isEmpty ? "(No subject)" : subject
+        self.from = from.capped(2000)
+        self.to = to.capped(2000)
+        self.subject = subject.isEmpty ? "(No subject)" : subject.capped(2000)
+        preview = body.capped(12000)
+        shortened = preview.utf8.count < body.utf8.count
         self.body = body
         self.account = account
         self.mailbox = mailbox
-        self.attachments = attachments
+        self.attachments = attachments.prefix(100).map { $0.capped(300) }
     }
 
     func excerpt(_ terms: [String]) -> String {
         for word in terms.prefix(8) {
             if let hit = body.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) {
-                let start = body.index(hit.lowerBound, offsetBy: -14, limitedBy: body.startIndex) ?? body.startIndex
-                return (start == body.startIndex ? "" : "…") + String(body[start...].prefix(140))
+                let scalars = body.unicodeScalars
+                let start = scalars.index(hit.lowerBound, offsetBy: -14, limitedBy: scalars.startIndex) ?? scalars.startIndex
+                return (start == scalars.startIndex ? "" : "…") + String(scalars[start...].prefix(140))
             }
         }
-        return String(body.prefix(140))
+        return body.capped(140)
     }
 
     var senderName: String {
@@ -50,7 +59,7 @@ struct Letter: Identifiable, Sendable {
     }
 
     var mailURL: URL? {
-        guard messageID.contains("@"), messageID.count < 512,
+        guard messageID.contains("@"), messageID.utf8.count < 512,
               !messageID.contains(where: { $0.isWhitespace || $0.isNewline || "<>".contains($0) }),
               let escaped = messageID.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
         else { return nil }
@@ -89,31 +98,42 @@ struct MailSearch: Sendable {
     /// With `typing`, an open quotation mark runs to the end and a last filter
     /// that is still being typed, such as `after:2026-0`, is left out.
     init(_ query: String, typing: Bool = false) throws {
-        var parts: [String] = []
+        var parts: [(name: String?, value: String)] = []
+        var name: String?
         var token = ""
         var quoted = false
+        var literal = false
+        func finish() {
+            if name != nil || !token.isEmpty { parts.append((name, token)) }
+            name = nil
+            token = ""
+            literal = false
+        }
         for char in query {
-            if char == "\"" { quoted.toggle() }
-            else if char.isWhitespace && !quoted {
-                if !token.isEmpty { parts.append(token); token = "" }
+            if char == "\"" {
+                quoted.toggle()
+                literal = true
+            } else if char.isWhitespace && !quoted { finish() }
+            // Only a colon before any quotation mark ends a field name.
+            else if char == ":" && !literal && name == nil {
+                name = token.lowercased()
+                token = ""
             } else { token.append(char) }
         }
         guard !quoted || typing else { throw Failure.quote }
-        let unfinished = typing && !token.isEmpty
-        if !token.isEmpty { parts.append(token) }
+        let unfinished = typing && (name != nil || !token.isEmpty)
+        finish()
 
         var parsed: [Filter] = []
         var terms: [String] = []
         for (index, part) in parts.enumerated() {
-            let pair = part.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            let name = pair.count == 1 ? "" : String(pair[0]).lowercased()
-            let value = String(pair.last!).trimmed
+            let value = part.value.trimmed
             let partial = unfinished && index == parts.count - 1
             guard !value.isEmpty else {
                 if partial { continue }
                 throw Failure.filter
             }
-            switch name {
+            switch part.name {
             case "after", "before":
                 if partial && value.count < 10 { continue }
                 let fmt = DateFormatter()
@@ -121,12 +141,12 @@ struct MailSearch: Sendable {
                 fmt.dateFormat = "yyyy-MM-dd"
                 guard let date = fmt.date(from: value), fmt.string(from: date) == value else { throw Failure.date }
                 let time = date.timeIntervalSince1970
-                parsed.append(name == "after" ? .after(time) : .before(time))
+                parsed.append(part.name == "after" ? .after(time) : .before(time))
             case "has":
                 if value.lowercased() == "attachment" { parsed.append(.attached) }
                 else if !(partial && "attachment".hasPrefix(value.lowercased())) { throw Failure.filter }
             default:
-                guard let field = Field(rawValue: name), pair.count == 1 || field != .any else { throw Failure.filter }
+                guard part.name != "", let field = Field(rawValue: part.name ?? "") else { throw Failure.filter }
                 terms.append(value)
                 parsed.append(.text(field, Needle(value)))
             }
@@ -310,7 +330,8 @@ struct MailSearch: Sendable {
             for try await batch in group { for letter in batch { letters[letter.id] = letter } }
         }
         for (id, hits) in page where results.shown < limit {
-            let shown = hits.prefix(limit - results.shown).compactMap { hit -> Letter? in
+            let shown = try hits.prefix(limit - results.shown).compactMap { hit -> Letter? in
+                try Task.checkCancellation()
                 guard var letter = letters[Letter.id(chunk: Int(hit.chunk), entry: Int(hit.entry))] else { return nil }
                 letter.snippet = letter.excerpt(highlights)
                 return letter

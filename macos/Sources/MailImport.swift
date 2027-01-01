@@ -154,11 +154,13 @@ struct MailScanner {
     static func separator(_ line: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
         guard line.count < 1024, line.starts(with: [70, 114, 111, 109, 32]) else { return false }
         let parts = line.split(whereSeparator: TextBytes.isSpace).map { String(decoding: $0, as: UTF8.self) }
-        guard parts.count >= 7, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(parts[2]),
-              parts[3].utf8.count == 3, let day = Int(parts[4]), (1...31).contains(day) else { return false }
-        let clock = parts[5].split(separator: ":")
+        // An empty sender leaves two spaces after From.
+        let at = line.dropFirst(5).first == 32 ? 1 : 2
+        guard parts.count >= at + 5, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(parts[at]),
+              parts[at + 1].utf8.count == 3, let day = Int(parts[at + 2]), (1...31).contains(day) else { return false }
+        let clock = parts[at + 3].split(separator: ":")
         guard (2...3).contains(clock.count), clock.allSatisfy({ $0.utf8.count == 2 && Int($0) != nil }) else { return false }
-        return parts[6...].prefix(2).contains { $0.utf8.count == 4 && Int($0) != nil }
+        return parts[(at + 4)...].prefix(2).contains { $0.utf8.count == 4 && Int($0) != nil }
     }
 }
 

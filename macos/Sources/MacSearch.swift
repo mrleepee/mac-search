@@ -79,6 +79,8 @@ final class MailModel: ObservableObject {
             async let complete = Self.read(urls, into: feed)
             do {
                 for await partial in updates {
+                    // Clear mail may have run since this update was sent.
+                    try Task.checkCancellation()
                     batch = partial
                     if partial.count > 0 { search(keeping: true) }
                     try await Task.sleep(for: .milliseconds(300))
@@ -278,9 +280,9 @@ struct Palette: View {
                     if !item.attachments.isEmpty {
                         Label(item.attachments.joined(separator: ", "), systemImage: "paperclip").foregroundStyle(.secondary)
                     }
-                    marked(item.body.isEmpty ? "No message text available." : String(item.body.prefix(12000)))
+                    marked(item.body.isEmpty ? "No message text available." : item.preview)
                         .lineSpacing(4)
-                    if item.body.count > 12000 { Text("Preview shortened").foregroundStyle(.secondary) }
+                    if item.shortened { Text("Preview shortened").foregroundStyle(.secondary) }
                 }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(18)
             }.id(item.id)
         } else { Text("Select a message").foregroundStyle(.secondary) }
