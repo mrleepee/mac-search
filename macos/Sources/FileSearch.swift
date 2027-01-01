@@ -5,6 +5,8 @@ struct FileHit: Identifiable, Sendable, Equatable {
     struct Line: Sendable, Equatable {
         let number: Int
         let text: String
+        /// The page of a PDF or scan. The text is then an extract from it, and `number` is the page too.
+        var page: Int? = nil
     }
     let path: String
     let isFolder: Bool

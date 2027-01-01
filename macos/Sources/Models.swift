@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Asks the engine one kind of question, and keeps the answer to the newest one.
+/// Asks one source one kind of question, and keeps the answer to the newest one.
 @MainActor
 final class Lookup {
     private(set) var reply = FileReply()
@@ -44,12 +44,14 @@ final class Lookup {
             return
         }
         // Reading takes a moment. Until then, keep the lines that hold the longer text too.
-        if let pattern = wanted.pattern {
+        if let pattern = wanted.pattern, wanted != last {
             var kept = FileReply()
             if let last, last.query == wanted.query {
                 kept.hits = reply.hits.compactMap { hit in
                     var hit = hit
-                    hit.lines = hit.lines.filter { $0.text.localizedCaseInsensitiveContains(pattern) }
+                    hit.lines = hit.lines.filter {
+                        $0.page == nil ? $0.text.localizedCaseInsensitiveContains(pattern) : DocumentStore.place(pattern, in: $0.text.folded) != nil
+                    }
                     return hit.lines.isEmpty ? nil : hit
                 }
             }
@@ -121,13 +123,22 @@ final class FileModel: ObservableObject {
     @Published private(set) var started: Bool
     let names: Lookup
     let inside: Lookup
+    /// The text inside PDFs and scans, which the engine does not read.
+    let documents: Lookup
+    private let library: DocumentLibrary?
+    /// nil until the library has said whether it is on.
+    @Published private(set) var reading: DocumentStatus?
+    /// More matches may come from documents that are being read now.
+    var growing: Bool { reading?.busy ?? false }
     private let client: FileClient
 
     /// For checks: lookups that need no engine.
-    init(names: Lookup, inside: Lookup) {
+    init(names: Lookup, inside: Lookup, documents: Lookup = Lookup { _, _ in FileReply() }) {
         client = FileClient(executable: URL(fileURLWithPath: "/nonexistent"))
         self.names = names
         self.inside = inside
+        self.documents = documents
+        library = nil
         started = true
     }
 
@@ -139,21 +150,72 @@ final class FileModel: ObservableObject {
         // A connection of its own: names must not wait for files being read.
         let reader = FileClient(executable: engine)
         inside = Lookup(pause: .milliseconds(120)) { try await reader.answer($0, budget: $1) }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let lister = FileClient(executable: engine)
+        let library = DocumentLibrary(file: home.appendingPathComponent("Library/Application Support/Mac Search/documents.sqlite"), home: home.path,
+                                      helper: engine.deletingLastPathComponent().appendingPathComponent("DocumentReader")) { try await lister.send($0) }
+        self.library = library
+        documents = Lookup(pause: .milliseconds(120)) { request, _ in try await library.search(request) }
         // Indexing the whole disk waits for a click, unless this Mac already has an index.
-        let index = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/FSearch/index.bin")
+        let index = home.appendingPathComponent("Library/Application Support/FSearch/index.bin")
         started = FileManager.default.fileExists(atPath: index.path)
         if started { start() }
+        Task { [weak self] in
+            for await status in library.updates { self?.show(status) }
+        }
     }
+
+    private var asked: FileRequest?
+    private var refreshed = Date.distantPast
+    /// Documents have been read since the search on screen.
+    private var stale = false
+    private var due: Task<Void, Never>?
+
+    func show(_ status: DocumentStatus) {
+        let before = reading ?? DocumentStatus()
+        reading = status
+        if status.on != before.on || status.read != before.read || status.scans != before.scans { stale = true }
+        freshen(now: !growing || status.on != before.on)
+    }
+
+    /// Documents that have just been read join the results, every two seconds at most while there are more.
+    private func freshen(now: Bool) {
+        guard stale, asked != nil else { return }
+        let wait = 2 + refreshed.timeIntervalSinceNow
+        // An answer under way would be thrown away, so let it come first.
+        if documents.settled, now || wait <= 0 {
+            due?.cancel()
+            due = nil
+            stale = false
+            refreshed = Date()
+            return documents.ask(asked, again: true)
+        }
+        guard due == nil else { return }
+        due = Task {
+            try? await Task.sleep(for: .seconds(now ? 0.2 : max(wait, 0.2)))
+            guard !Task.isCancelled else { return }
+            due = nil
+            freshen(now: !growing)
+        }
+    }
+
+    func readDocuments() { Task { await library?.start() } }
+    func readScansNow() { Task { await library?.readScansNow() } }
+    func forgetDocuments() { Task { await library?.forget() } }
 
     func ask(names wanted: FileRequest?, inside text: FileRequest?, again: Bool = false) {
         names.ask(started ? wanted : nil, again: again)
         inside.ask(started ? text : nil, again: again)
+        let question = started ? text : nil
+        if question != asked || again { stale = false }
+        asked = question
+        documents.ask(asked, again: again)
     }
 
     func start() {
         started = true
         error = nil
+        Task { await library?.resume() }
         Task {
             while true {
                 do {
@@ -173,7 +235,11 @@ final class FileModel: ObservableObject {
 
     /// Full Disk Access applies to a process from its launch on.
     func restart() async throws {
-        try await client.stop()
+        await library?.stop()
+        do { try await client.stop() } catch {
+            await library?.resume()
+            throw error
+        }
         start()
     }
 }
@@ -353,6 +419,7 @@ final class SearchModel: ObservableObject {
         let files = self.files
         files.names.updated = { [weak self] in self?.refresh() }
         files.inside.updated = { [weak self] in self?.refresh() }
+        files.documents.updated = { [weak self] in self?.refresh() }
         mail.updated = { [weak self] in self?.refresh() }
         relays = [files.objectWillChange.sink { [weak self] in self?.objectWillChange.send() },
                   mail.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }]
@@ -363,18 +430,21 @@ final class SearchModel: ObservableObject {
     /// The results answer what was typed. Text inside files may still join them, unless it is all that was asked.
     private var quick: Bool {
         (files.names.settled || files.names.progress != nil) && mail.settled
-            && (files.inside.settled || plan.names != nil || plan.mail != nil)
+            && ((files.inside.settled && files.documents.settled) || plan.names != nil || plan.mail != nil)
     }
-    var finished: Bool { quick && files.names.settled && files.inside.settled && !files.names.looking && !files.inside.looking && !mail.loading }
+    var finished: Bool { quick && files.names.settled && files.inside.settled && files.documents.settled && !files.names.looking
+        && !files.inside.looking && !files.documents.looking && !mail.loading }
     /// What stopped a source from answering.
     var problem: String? {
-        searched ? files.names.error ?? files.inside.error ?? mail.error : plan.note ?? files.error ?? mail.error
+        searched ? files.names.error ?? files.inside.error ?? files.documents.error ?? mail.error : plan.note ?? files.error ?? mail.error
     }
 
     private func ask(again: Bool = false) {
         plan = SearchPlan(query, scope: scope)
         pinned = false
         touched = false
+        asked = Date()
+        complete = false
         opensFirst = nil
         notice = nil
         // Each of these may answer at once, with the others still to be asked.
@@ -385,10 +455,18 @@ final class SearchModel: ObservableObject {
         refresh()
     }
     private var asking = false
+    private var asked = Date()
+    /// Every source had answered at the last refresh.
+    private var complete = false
 
     private func refresh() {
         guard !asking else { return }
-        var found = Ranking.rows(names: files.names.reply.hits, inside: files.inside.reply.hits, mail: mail.results.groups,
+        // Documents may be read for hours. What has been on show for a moment stays selected, whatever they bring.
+        if complete, !rows.isEmpty, asked.timeIntervalSinceNow < -2 { pinned = true }
+        // Taken in turn, so that a hundred matches in code do not push every document down.
+        let text = files.inside.reply.hits, documents = files.documents.reply.hits
+        let inside = (0..<max(text.count, documents.count)).flatMap { documents.dropFirst($0).prefix(1) + text.dropFirst($0).prefix(1) }
+        var found = Ranking.rows(names: files.names.reply.hits, inside: inside, mail: mail.results.groups,
                                  terms: plan.terms, merged: scope == .all)
         // Mail on its own has an order that the reader chose.
         if touched, scope != .mail {
@@ -400,8 +478,10 @@ final class SearchModel: ObservableObject {
         if !pinned || !rows.contains(where: { $0.id == selected }) { selected = rows.first?.id }
         // The best result may be the text inside a file, so the top stays selected until that is in.
         // Files read only in part are read again shortly, and may hold the best result.
-        let again = files.inside.looking && files.inside.reply.unread == 0
-        if quick, files.inside.settled, !again, !rows.isEmpty { pinned = true }
+        let again = (files.inside.looking && files.inside.reply.unread == 0) || files.documents.looking
+        complete = quick && files.inside.settled && files.documents.settled && !again
+        // While documents are being read, a better one may come any moment.
+        if complete, !files.growing, !rows.isEmpty { pinned = true }
         // After a longer wait, a file opening would be a surprise.
         if let asked = opensFirst, quick, let row {
             opensFirst = nil

@@ -83,6 +83,29 @@ import Foundation
         _ = try await inside.answer(.success([file("studio.txt", "studio"), file("old.txt", "studio lease")]))
         try await until("the new answer is") { opened.last == "studio.txt" }
 
+        // Text inside PDFs comes from a source of its own.
+        let code = Source(), pages = Source()
+        let both = SearchModel(files: FileModel(names: Lookup { _, _ in FileReply() }, inside: Lookup { request, _ in try await code.ask(request) },
+                                                documents: Lookup { request, _ in try await pages.ask(request) }))
+        both.scope = .contents
+        both.query = "break clause"
+        _ = try await code.answer(.success([file("a.txt", "break clause"), file("b.txt", "break clause")]))
+        try await until("text in files") { both.rows.count == 2 }
+        check(!both.finished, "documents are still to come")
+        check(try await pages.answer(.success([file("lease.pdf", "The break clause applies.")])).pattern == "break clause", "documents get the same question")
+        // More documents are read, each update soon after the last, and the last one brings nothing itself.
+        try await until("documents join in turn") { both.finished && both.rows.map { $0.id.components(separatedBy: "/").last } == ["lease.pdf", "a.txt", "b.txt"] }
+
+        both.files.show(DocumentStatus(on: true, read: 1, unread: 2))
+        _ = try await pages.answer(.success([file("lease.pdf", "The break, clause applies.")]))
+        try await until("asked again when turned on") { both.files.documents.settled && both.files.documents.reply.hits.first?.lines.first?.text.contains(",") == true }
+        both.files.show(DocumentStatus(on: true, read: 2, unread: 1))
+        check(both.files.documents.settled, "not for every document")
+        both.files.show(DocumentStatus(on: true, read: 2, unread: 0, locked: 1))
+        check(!both.files.documents.settled && both.files.documents.reply.hits.count == 1, "asked again at the end, keeping what is on show")
+        _ = try await pages.answer(.success([file("lease.pdf", "The break, clause applies."), file("new.pdf", "break clause")]))
+        try await until("the one in between is found") { both.finished && both.rows.count == 4 }
+
         model.scope = .names
         _ = try await names.answer(.success([]))
         model.query = "indexing"

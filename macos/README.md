@@ -34,6 +34,17 @@ The [main README](../README.md#queries) lists every filter and what content sear
 - **Background indexer.** The app starts the bundled `fsearch` daemon, which shares one index with the command line and its MCP server. It keeps running after **Quit** so the index stays current. Stop it with `target/release/fsearch stop`, also after a rebuild to move to the new version. If you installed the login agent with `fsearch install --login`, that copy does the indexing: it restarts after `stop`, and it is the one that needs Full Disk Access. The index is in `~/Library/Application Support/FSearch`.
 - **Checks.** `target/mail/FileTests target/release/fsearch` runs real searches against a temporary index. It lists the whole disk once.
 
+## Search PDFs and scans
+
+Choose **Read them** in the offer under the search box, or **Documents → Read PDFs and scans**. From then on, text inside them joins the same list, with the page it is on.
+
+- **What is read.** PDFs anywhere in your home folder, and pictures (PNG, JPEG, HEIC, TIFF) over 20 KB in Desktop, Documents, Downloads and iCloud Drive. Hidden folders, app packages, `node_modules` and most of `~/Library` are left out, and so are the folders in `content-skip.txt`. Without Full Disk Access, Desktop, Documents, Downloads and iCloud Drive are left out too. Files that are only in iCloud are not downloaded.
+- **When.** Text stored in PDFs is taken straight away. Scans and pictures need text recognition, which waits until the Mac is plugged in and has been idle for two minutes. **Documents → Read waiting scans now** starts it at once. Reading happens while Mac Search is running. The menu also counts what could not be read.
+- **Matching.** Words must appear in the order typed, on one page. Case, accents and punctuation do not matter, and the last word may be unfinished. Parts inside a word are not found, so `lease` does not find `sublease`. `grep:` and `regex:` do not look inside documents. Text recognition makes mistakes, above all with handwriting and poor scans.
+- **Privacy.** Apple’s PDFKit and Vision do the reading on this Mac, and nothing is sent anywhere. The text is kept unencrypted in `~/Library/Application Support/Mac Search`, readable only by your user account and left out of Time Machine. It is not shared with the command line or the MCP server. **Documents → Stop and delete their text** removes it.
+- **Limits.** The first 5,000 pages of a document are read. PDFs with a password are not.
+- **Checks.** `target/mail/DocumentTests target/mail/DocumentReader target/release/fsearch` reads generated PDFs and scans, and searches them through the real engine.
+
 ## Search mail
 
 Choose **Mail** beside the search box, then **Try sample mail**. Try `from:alex subject:"lease renewal" after:2026-09-01 has:attachment`. It should find Alex’s original message and the name of the PDF.
