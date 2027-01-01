@@ -46,6 +46,34 @@ import PDFKit
         try check(DocumentStore.expression(#"say "hi" no"#) == #""say ""hi"" no"*"#, "quoted expression")
         try check(DocumentStore.expression("- a") == nil, "too little to look for")
 
+        try check(DocumentStore.expression("東京都庁") == #""東 京 都 庁"*"#, "characters without spaces")
+        let long = String(repeating: "filler words ", count: 40) + "the Café-Break, clause of 東京都庁 ends " + String(repeating: "more words ", count: 40)
+        let extract = DocumentStore.extract(DocumentStore.spaced(long), "cafe break clau")
+        try check(extract.contains("Café-Break, clause of 東京都庁 ends") && extract.hasPrefix("…") && extract.hasSuffix("…") && extract.count < 240, "extract around a match")
+
+        // A scan stopped part way carries on after the last page kept, and an index in use by another copy is left alone.
+        do {
+            let file = tmp.appendingPathComponent("part/documents.sqlite"), store = try DocumentStore(file)
+            try Data("x".utf8).write(to: docs.appendingPathComponent("part.pdf"))
+            let listed = [FileHit(path: docs.appendingPathComponent("part.pdf").path, isFolder: false, size: 1, modified: .now)]
+            let (first, second) = (try await store.sync(listed, scope: scope), try await store.sync(listed, scope: scope))
+            try check(first && !second, "a change is noticed once")
+            guard let item = try await store.next(.text) else { throw Failed(label: "waiting document") }
+            try await store.finish(item, .scan)
+            try await store.add(.init(number: 1, text: "page one"), to: item)
+            try check(try await store.next(.scan)?.next == 2, "carries on after page one")
+            let other = try Database(file.path)
+            try other.run("BEGIN IMMEDIATE")
+            let again = try DocumentStore(file)
+            try check(try await again.matches("\"page one\"*", limit: 10).found.count == 1, "opens while another copy writes")
+            try other.run("ROLLBACK")
+            // No longer listed, as when a picture is cropped until it is tiny.
+            try Data("xy".utf8).write(to: docs.appendingPathComponent("part.pdf"))
+            _ = try await store.sync([], scope: scope)
+            try check(try await store.matches("\"page one\"*", limit: 10).found.isEmpty, "old text goes when an unlisted file changes")
+            try FileManager.default.removeItem(at: docs.appendingPathComponent("part.pdf"))
+        }
+
         // Documents to read.
         try pdf(docs.appendingPathComponent("lease.pdf"), ["Studio lease between the parties.", "The break clause applies after twelve months."])
         try pdf(docs.appendingPathComponent("scan.pdf"), ["Landlord consent is required for alterations."], scanned: true)
@@ -128,6 +156,19 @@ import PDFKit
         try check(try await names(reader, "landlord consent") == ["consent.pdf"], "a renamed scan keeps its text")
         try check(try await names(reader, "parking permits") == ["lease.pdf"], "changed text")
         try check(try await (names(reader, "break clause"), names(reader, "garden furniture")) == (["rates (draft) [2].pdf"], []), "old text is gone")
+
+        // A new case for a name, and a stop and start.
+        let small = docs.appendingPathComponent("lease.pdf")
+        try FileManager.default.moveItem(at: small, to: docs.appendingPathComponent("Lease.pdf"))
+        try await settled(reader, "a name in another case") { $0.read == 5 && $0.unread == 0 }
+        for _ in 0..<100 where try await names(reader, "parking permits") != ["Lease.pdf"] { try await Task.sleep(for: .milliseconds(50)) }
+        try check(try await names(reader, "parking permits") == ["Lease.pdf"], "found under its new name, once")
+        await reader.stop()
+        try pdf(docs.appendingPathComponent("extra.pdf"), ["Chimney swept before the first fire."])
+        await reader.start()
+        try await settled(reader, "reads again after a stop") { $0.read == 6 && $0.failed == 1 }
+        try FileManager.default.removeItem(at: docs.appendingPathComponent("extra.pdf"))
+        try await settled(reader, "a deleted document") { $0.read == 5 }
 
         // Carries on after a restart, and while idle without being asked.
         await reader.stop()

@@ -56,7 +56,12 @@ struct DocumentStatus: Sendable, Equatable {
 
 struct DocumentFailure: LocalizedError, Equatable {
     let errorDescription: String?
-    init(_ text: String) { errorDescription = text }
+    /// The file is unusable, as opposed to busy or on a full disk.
+    var damaged = false
+    init(_ text: String, damaged: Bool = false) {
+        errorDescription = text
+        self.damaged = damaged
+    }
 }
 
 /// Just enough SQLite. Not thread safe: each one belongs to one actor.
@@ -81,7 +86,9 @@ final class Database {
     }
 
     private func failure() -> DocumentFailure {
-        DocumentFailure("The document index failed: " + (sqlite3_errmsg(handle).map { String(cString: $0) } ?? "unknown error"))
+        let code = sqlite3_errcode(handle) & 0xFF
+        return DocumentFailure("The document index failed: " + (sqlite3_errmsg(handle).map { String(cString: $0) } ?? "unknown error"),
+                               damaged: code == SQLITE_CORRUPT || code == SQLITE_NOTADB)
     }
 
     func run(_ sql: String, _ values: Value..., each: (Row) -> Void = { _ in }) throws {
@@ -142,8 +149,9 @@ actor DocumentStore {
     private let database: Database
 
     init(_ file: URL) throws {
-        do { database = try Self.open(file) } catch {
-            // Damaged, or from another version. It only holds copies, so start again.
+        do { database = try Self.open(file) } catch let failure as DocumentFailure where failure.damaged {
+            // Damaged, or from another version. It only holds copies, so start again. Never for a busy file or a
+            // full disk: recognising everything again could take days.
             Self.remove(file)
             database = try Self.open(file)
         }
@@ -167,7 +175,9 @@ actor DocumentStore {
         try database.run("PRAGMA synchronous = NORMAL")
         var found: Int64 = 0
         try database.run("PRAGMA user_version") { found = $0.int(0) }
-        guard found == 0 || found == version else { throw DocumentFailure("The document index has another version.") }
+        guard found == 0 || found == version else { throw DocumentFailure("The document index has another version.", damaged: true) }
+        // Nothing to write, so this also works while another copy of the app is writing.
+        if found == version { return database }
         try database.run("""
         CREATE TABLE IF NOT EXISTS documents (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, size INTEGER NOT NULL,
             modified INTEGER NOT NULL, file INTEGER NOT NULL, state INTEGER NOT NULL, next INTEGER NOT NULL DEFAULT 1, missed INTEGER NOT NULL DEFAULT 0)
@@ -181,7 +191,8 @@ actor DocumentStore {
     private struct Known { let id, size, modified, file: Int64; let state: State }
 
     /// Match the store to the files the search engine lists.
-    func sync(_ found: [FileHit], scope: DocumentScope) throws {
+    /// Returns whether anything was different.
+    func sync(_ found: [FileHit], scope: DocumentScope) throws -> Bool {
         var known: [String: Known] = [:]
         try database.run("SELECT id, path, size, modified, file, state FROM documents") {
             known[$0.text(1)] = Known(id: $0.int(0), size: $0.int(2), modified: $0.int(3), file: $0.int(4), state: State(rawValue: $0.int(5)) ?? .text)
@@ -198,8 +209,12 @@ actor DocumentStore {
         }
         // A file missing from the list may only be out of reach for now, so look before forgetting it.
         let missing = known.filter { !listed.contains($0.key) }
-        let gone = missing.filter { !scope.reads($0.key) || Self.isGone($0.key) }
-        guard !changes.isEmpty || !gone.isEmpty else { return }
+        // On most disks `Scan.pdf` still seems to be there after it became `scan.pdf`.
+        let anyCase = missing.isEmpty ? [] : Set(listed.map { $0.lowercased() })
+        let gone = missing.filter { path, was in
+            !scope.reads(path) || anyCase.contains(path.lowercased()) || Self.isGone(path) || Self.isChanged(path, was)
+        }
+        guard !changes.isEmpty || !gone.isEmpty else { return false }
         try database.transaction {
             var moved = Dictionary(gone.map { ($0.value.file, $0) }, uniquingKeysWith: { a, _ in a })
             for (hit, old, file, state) in changes {
@@ -227,7 +242,16 @@ actor DocumentStore {
                 if same { try forget(was.id) }
             }
         }
+        return true
     }
+
+    /// A picture cropped until it is too small to be listed must not keep its old text.
+    private static func isChanged(_ path: String, _ was: Known) -> Bool {
+        guard let about = look(path) else { return false }
+        return about.st_size != was.size || Int64(about.st_mtimespec.tv_sec) != was.modified
+    }
+
+    static func isAway(_ path: String) -> Bool { look(path).map { $0.st_flags & UInt32(SF_DATALESS) != 0 } ?? false }
 
     private static func look(_ path: String) -> stat? {
         var about = stat()
@@ -261,7 +285,9 @@ actor DocumentStore {
 
     /// Files that could not be opened get another chance each time reading starts.
     func retryDenied() throws {
-        try database.run("UPDATE documents SET state = ? WHERE state = ?", .int(State.text.rawValue), .int(State.denied.rawValue))
+        // A scan that was partly recognised carries on where it was.
+        try database.run("UPDATE documents SET state = CASE WHEN next > 1 THEN ? ELSE ? END WHERE state = ?",
+                         .int(State.scan.rawValue), .int(State.text.rawValue), .int(State.denied.rawValue))
     }
 
     func finish(_ item: Item, _ state: State, pages: [Page] = []) throws {
@@ -296,7 +322,7 @@ actor DocumentStore {
         guard page.number > 0, page.number < Self.span else { return }
         let row = item.id * Self.span + Int64(page.number)
         try database.run("DELETE FROM pages WHERE rowid = ?", .int(row))
-        let text = Self.tidy(page.text)
+        let text = Self.spaced(Self.tidy(page.text))
         if !text.isEmpty { try database.run("INSERT INTO pages (rowid, text) VALUES (?, ?)", .int(row), .text(text)) }
     }
 
@@ -307,6 +333,17 @@ actor DocumentStore {
         return TextBytes.collapse(Array(joined.utf8))
     }
 
+    private static let ideograph = #"[\p{Han}\p{Hiragana}\p{Katakana}]"#
+
+    /// Chinese and Japanese put no spaces between words, so index each character as one.
+    static func spaced(_ text: String) -> String {
+        text.replacingOccurrences(of: "(?<=\(ideograph))(?=\\S)|(?<=\\S)(?=\(ideograph))", with: " ", options: .regularExpression)
+    }
+
+    private static func unspaced(_ text: String) -> String {
+        text.replacingOccurrences(of: "(?<=\(ideograph)) (?=\(ideograph))", with: "", options: .regularExpression)
+    }
+
     func counts() throws -> [State: Int] {
         var counts: [State: Int] = [:]
         try database.run("SELECT state, count(*) FROM documents GROUP BY state") { row in
@@ -315,45 +352,62 @@ actor DocumentStore {
         return counts
     }
 
-    struct Match: Sendable { let id: Int64; let path: String; var rows: [Int64] }
-
     /// Words in order, the last of which may be unfinished. nil when there is too little to look for.
     static func expression(_ pattern: String) -> String? {
-        let text = tidy(pattern)
+        let text = spaced(tidy(pattern))
         guard text.unicodeScalars.lazy.filter(CharacterSet.alphanumerics.contains).prefix(2).count == 2 else { return nil }
         return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\"*"
     }
 
+    struct Match: Sendable { let id: Int64; var rows: [Int64] }
+
     /// Documents with a page that holds the expression, best first.
     func matches(_ expression: String, limit: Int) throws -> (found: [Match], cut: Bool) {
-        var rows: [Int64] = []
-        try database.run("SELECT rowid FROM pages WHERE pages MATCH ? ORDER BY rank LIMIT ?", .text(expression), .int(Int64(limit))) { rows.append($0.int(0)) }
-        var found: [Match] = [], places: [Int64: Int] = [:]
-        for row in rows {
-            let id = row / Self.span
-            if let place = places[id] {
-                found[place].rows.append(row)
-                continue
+        // A search that has been replaced by a newer one may have waited here.
+        try Task.checkCancellation()
+        var found: [Match] = [], places: [Int64: Int] = [:], count = 0
+        try database.run("SELECT rowid FROM pages WHERE pages MATCH ? ORDER BY rank LIMIT ?", .text(expression), .int(Int64(limit))) {
+            let row = $0.int(0), id = row / Self.span
+            count += 1
+            if let place = places[id] { found[place].rows.append(row) } else {
+                places[id] = found.count
+                found.append(Match(id: id, rows: [row]))
             }
-            var path: String?
-            try database.run("SELECT path FROM documents WHERE id = ?", .int(id)) { path = $0.text(0) }
-            guard let path else { continue }
-            places[id] = found.count
-            found.append(Match(id: id, path: path, rows: [row]))
         }
-        return (found, rows.count == limit)
+        return (found, count == limit)
+    }
+
+    func paths(_ matches: ArraySlice<Match>) throws -> [Int64: String] {
+        var paths: [Int64: String] = [:]
+        for match in matches { try database.run("SELECT path FROM documents WHERE id = ?", .int(match.id)) { paths[match.id] = $0.text(0) } }
+        return paths
     }
 
     /// The text around the first match on each of the best pages, in page order.
-    func extracts(_ match: Match, _ expression: String, most: Int = 8) throws -> [FileHit.Line] {
+    func extracts(_ match: Match, _ pattern: String, most: Int = 8) throws -> [FileHit.Line] {
+        try Task.checkCancellation()
         var lines: [FileHit.Line] = []
         for row in match.rows.prefix(most).sorted() {
             let page = Int(row % Self.span)
-            try database.run("SELECT snippet(pages, 0, '', '', '…', 24) FROM pages WHERE pages MATCH ? AND rowid = ?", .text(expression), .int(row)) {
-                lines.append(.init(number: page, text: $0.text(0), page: page))
+            // Cut here, because FTS5's own snippet() looks the words up again for every page.
+            try database.run("SELECT text FROM pages WHERE rowid = ?", .int(row)) {
+                lines.append(.init(number: page, text: Self.extract($0.text(0), pattern), page: page))
             }
         }
         return lines
+    }
+
+    /// About two lines of `text` from a few words before `pattern`.
+    static func extract(_ text: String, _ pattern: String) -> String {
+        let words = spaced(tidy(pattern)).folded.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
+        let folded = text.folded
+        let hit = folded.range(of: #"(?<![\p{L}\p{N}])"# + words.joined(separator: #"[^\p{L}\p{N}]+"#), options: .regularExpression)
+        // Folding keeps the number of characters, near enough to place an extract.
+        let at = hit.map { folded.distance(from: folded.startIndex, to: $0.lowerBound) } ?? 0
+        var start = text.index(text.startIndex, offsetBy: max(0, at - 60), limitedBy: text.endIndex) ?? text.startIndex
+        if start > text.startIndex { start = text[start...].firstIndex(of: " ").map { text.index(after: $0) } ?? start }
+        let end = text.index(start, offsetBy: 220, limitedBy: text.endIndex) ?? text.endIndex
+        return unspaced((start > text.startIndex ? "…" : "") + text[start..<end] + (end < text.endIndex ? "…" : ""))
     }
 }
 
@@ -405,19 +459,27 @@ actor DocumentLibrary {
     var current: DocumentStatus { status }
 
     /// Carry on if it was turned on before.
-    func resume() { if FileManager.default.fileExists(atPath: file.path) { start() } }
+    func resume() async { if FileManager.default.fileExists(atPath: file.path) { await start() } }
 
     /// Turn it on.
-    func start() {
+    func start() async {
+        // After a stop that is still under way.
+        while let ending = stopping {
+            await ending.value
+            if stopping == ending { stopping = nil }
+        }
         guard worker == nil else { return }
         status = DocumentStatus(on: true)
         do {
-            let store = try self.store ?? DocumentStore(file)
-            self.store = store
-            if finder == nil { finder = try DocumentStore(file) }
-            worker = Task { await work(store) }
+            try connect()
+            worker = Task { await work() }
         } catch { status.error = error.localizedDescription }
         feed.yield(status)
+    }
+
+    private func connect() throws {
+        let store = try DocumentStore(file)
+        (self.store, finder) = (store, try DocumentStore(file))
     }
 
     /// Recognise the waiting scans now.
@@ -426,26 +488,32 @@ actor DocumentLibrary {
         nap?.cancel()
     }
 
-    /// Stop reading. What has been read stays searchable.
-    func stop() async {
+    /// Stop reading. What has been read stays on disk.
+    func stop() async { await end(forgetting: false) }
+
+    /// Stop, and delete everything that was read.
+    func forget() async { await end(forgetting: true) }
+
+    private func end(forgetting: Bool) async {
+        let (worker, earlier) = (self.worker, stopping)
+        self.worker = nil
         worker?.cancel()
         nap?.cancel()
         pages.stop()
-        await worker?.value
-        worker = nil
+        let ending = Task {
+            await earlier?.value
+            await worker?.value
+            (store, finder, hurried) = (nil, nil, false)
+            if forgetting { DocumentStore.remove(file) }
+            status = DocumentStatus()
+            feed.yield(status)
+        }
+        stopping = ending
+        await ending.value
+        if stopping == ending { stopping = nil }
     }
 
-    /// Stop, and delete everything that was read.
-    func forget() async {
-        await stop()
-        store = nil
-        finder = nil
-        hurried = false
-        DocumentStore.remove(file)
-        status = DocumentStatus()
-        feed.yield(status)
-    }
-
+    private var stopping: Task<Void, Never>?
     private var nap: Task<Void, Never>?
     private func rest(_ time: Duration) async {
         let nap = Task { _ = try? await Task.sleep(for: time) }
@@ -455,39 +523,65 @@ actor DocumentLibrary {
         self.nap = nil
     }
 
-    private func work(_ store: DocumentStore) async {
-        do { try await store.retryDenied() } catch { status.error = error.localizedDescription }
-        while !Task.isCancelled {
-            var wait = pause
+    /// When the files were last listed.
+    private var listed = ContinuousClock.now
+
+    private func work() async {
+        do { try await store?.retryDenied() } catch { status.error = error.localizedDescription }
+        // Rounds without news, each of which doubles the wait.
+        var calm = 0
+        while !Task.isCancelled, let store {
+            var unfinished = false
             do {
-                try await store.sync(list(), scope: DocumentScope(home: home))
+                listed = .now
+                calm = try await store.sync(list(), scope: DocumentScope(home: home)) ? 0 : min(calm + 1, 4)
                 status.error = nil
                 try await report(store)
-                while !Task.isCancelled, let item = try await store.next(.text) {
+                // List the files again now and then, also during long work.
+                while !Task.isCancelled, !unfinished, let item = try await store.next(.text) {
                     try await take(item, store)
                     try await report(store)
+                    unfinished = ContinuousClock.now - listed > pause * 5
                 }
-                // Look for new files between long scans, not only after the last one.
-                let started = ContinuousClock.now
-                while !Task.isCancelled, mayScan, let item = try await store.next(.scan) {
+                while !Task.isCancelled, !unfinished, mayScan, let item = try await store.next(.scan) {
                     status.scanning = true
                     try await report(store)
                     try await recognise(item, store)
-                    if ContinuousClock.now - started > pause { wait = .zero; break }
+                    unfinished = ContinuousClock.now - listed > pause * 5
                 }
+                if !unfinished { status.scanning = false }
                 if try await store.next(.scan) == nil { hurried = false }
-                status.scanning = false
                 try await report(store)
             } catch FileFailure.indexing {
-                wait = min(pause, .seconds(2))
+                await rest(min(pause, .seconds(2)))
+                continue
             } catch {
-                // Cancelled, or the engine or the disk is in trouble. Try again later.
+                if Task.isCancelled { return }
+                // Damaged while in use: start again. Otherwise the engine or the disk is in trouble, so try later.
                 status.scanning = false
-                if !Task.isCancelled { status.error = error.localizedDescription }
+                status.error = error.localizedDescription
+                if (error as? DocumentFailure)?.damaged == true {
+                    DocumentStore.remove(file)
+                    do { try connect() } catch { status.error = error.localizedDescription }
+                }
                 feed.yield(status)
             }
-            if wait > .zero { await rest(wait) }
+            if unfinished { continue }
+            // Waiting scans only need a look at whether the Mac is idle, which costs next to nothing.
+            for _ in 0..<(1 << calm) {
+                await rest(pause)
+                if Task.isCancelled || awake || (status.scans > 0 && mayScan) { break }
+            }
+            awake = false
         }
+    }
+
+    /// Somebody is searching, so look for new files soon.
+    private var awake = false
+    private func wake() {
+        guard ContinuousClock.now - listed > min(pause, .seconds(30)) else { return }
+        awake = true
+        nap?.cancel()
     }
 
     private var mayScan: Bool { hurried || quiet() }
@@ -540,11 +634,16 @@ actor DocumentLibrary {
     /// Recognise the pages without text, until the Mac is needed for something else.
     private func recognise(_ item: DocumentStore.Item, _ store: DocumentStore) async throws {
         guard try await opens(item, store) else { return }
+        var progress = false
         for await reply in pages.read(PageJob(path: item.path, scan: true, from: item.next)) {
             try Task.checkCancellation()
             if let page = reply.page {
-                if let text = reply.text { try await store.add(.init(number: page, text: text), to: item) } else {
-                    guard mayScan else { return pages.stop() }
+                if let text = reply.text {
+                    try await store.add(.init(number: page, text: text), to: item)
+                    progress = true
+                } else {
+                    // At least one page a round, however long the listing took.
+                    guard mayScan, !progress || ContinuousClock.now - listed <= pause * 5 else { return pages.stop() }
                     try await store.begin(page, of: item)
                 }
             }
@@ -560,6 +659,11 @@ actor DocumentLibrary {
     }
 
     private func opens(_ item: DocumentStore.Item, _ store: DocumentStore) async throws -> Bool {
+        // iCloud may have taken it back while it waited. Opening it could download it.
+        if DocumentStore.isAway(item.path) {
+            try await store.finish(item, .away)
+            return false
+        }
         let file = open(item.path, O_RDONLY | O_NONBLOCK)
         if file >= 0 {
             close(file)
@@ -573,17 +677,23 @@ actor DocumentLibrary {
     func search(_ request: FileRequest) async throws -> FileReply {
         var reply = FileReply()
         guard let finder, let pattern = request.pattern, let expression = DocumentStore.expression(pattern) else { return reply }
-        let (matches, cut) = try await finder.matches(expression, limit: 4000)
+        wake()
+        let (matches, cut) = try await finder.matches(expression, limit: 50_000)
+        // The engine takes one `path:` filter. When the user's own is there, list what it allows and match here.
+        let own = request.query.contains("path:")
+        let allowed = own && !matches.isEmpty ? try await pick(nil, request) : []
         var at = 0
         // The engine applies the filters, and drops files that have gone.
         while at < matches.count, reply.hits.count < FileRequest.limit {
             try Task.checkCancellation()
             let batch = matches[at..<min(at + 100, matches.count)]
             at = batch.endIndex
-            let kept = Dictionary(try await pick(batch.map(\.path), request).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+            let paths = try await finder.paths(batch)
+            let hits = own ? allowed : try await pick(Array(paths.values), request)
+            let kept = Dictionary(hits.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
             for match in batch where reply.hits.count < FileRequest.limit {
-                guard var hit = kept[match.path] else { continue }
-                hit.lines = try await finder.extracts(match, expression)
+                guard let path = paths[match.id], var hit = kept[path] else { continue }
+                hit.lines = try await finder.extracts(match, pattern)
                 if !hit.lines.isEmpty { reply.hits.append(hit) }
             }
         }
@@ -591,17 +701,13 @@ actor DocumentLibrary {
         return reply
     }
 
-    private func pick(_ paths: [String], _ request: FileRequest) async throws -> [FileHit] {
-        var fields: [String: Any] = ["q": request.query, "limit": paths.count]
-        // The engine takes one `path:` filter. Beside the user's own, match names here and paths below.
-        if request.query.contains("path:") {
-            fields["limit"] = 10_000
-        } else {
-            fields["path"] = "(?-i)^(?:" + paths.map(Self.escaped).joined(separator: "|") + ")$"
-        }
+    /// Those of `paths` that pass the request's filters. nil for every document that does.
+    private func pick(_ paths: [String]?, _ request: FileRequest) async throws -> [FileHit] {
+        var fields: [String: Any] = ["q": request.query, "limit": paths?.count ?? 200_000]
+        if let paths { fields["path"] = "(?-i)^(?:" + paths.map(Self.escaped).joined(separator: "|") + ")$" }
+        if !["ext:", "type:", "*."].contains(where: request.query.contains) { fields["ext"] = (["pdf"] + DocumentScope.pictures).joined(separator: ",") }
         // Every document is under home. Saying so gets an answer while the first index of the disk is still being built.
         if !request.query.split(separator: " ").contains(where: { $0.hasPrefix("in:") }) { fields["in"] = home }
-        if !["ext:", "type:", "*."].contains(where: request.query.contains) { fields["ext"] = (["pdf"] + DocumentScope.pictures).joined(separator: ",") }
         return try FileRequest.reply(await engine(JSONSerialization.data(withJSONObject: fields))).hits
     }
 

@@ -51,11 +51,21 @@ final class PageReader: @unchecked Sendable {
 
     func read(_ job: PageJob) -> AsyncStream<PageReply> {
         let (stream, feed) = AsyncStream.makeStream(of: PageReply.self)
+        let dropped = Dropped()
+        feed.onTermination = { _ in dropped.set() }
         queue.async { [self] in
-            run(job, into: feed)
+            if !dropped.isSet { run(job, into: feed) }
             feed.finish()
         }
         return stream
+    }
+
+    /// Whether anyone still wants the answer.
+    private final class Dropped: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set() { lock.withLock { value = true } }
     }
 
     /// Give up on the current file. The next one gets a new helper.
@@ -67,23 +77,30 @@ final class PageReader: @unchecked Sendable {
         // A fresh helper now and then gives back whatever memory the last one held on to.
         if jobs >= 50 { disconnect() }
         jobs += 1
+        // An idle helper may have been stopped since its last job. That is not this file's fault, so ask again once.
+        let reused = input != nil
+        if !answer(job, into: feed), !reused || !answer(job, into: feed) { feed.yield(PageReply(end: .crashed)) }
+    }
+
+    /// false when the helper went before its first answer.
+    private func answer(_ job: PageJob, into feed: AsyncStream<PageReply>.Continuation) -> Bool {
         if input == nil {
             do { try connect() } catch {
                 feed.yield(PageReply(end: .unavailable))
-                return
+                return true
             }
         }
-        do { try input?.write(contentsOf: JSONEncoder().encode(job) + Data("\n".utf8)) } catch {
-            disconnect()
-            feed.yield(PageReply(end: .crashed))
-            return
-        }
-        while let reply = next() {
-            feed.yield(reply)
-            if reply.end != nil { return }
+        var started = false
+        if (try? input?.write(contentsOf: JSONEncoder().encode(job) + Data("\n".utf8))) != nil {
+            while let reply = next() {
+                started = true
+                if case .terminated = feed.yield(reply) { break }
+                if reply.end != nil { return true }
+            }
         }
         disconnect()
-        feed.yield(PageReply(end: .crashed))
+        if started { feed.yield(PageReply(end: .crashed)) }
+        return started
     }
 
     /// nil when the helper has gone.
