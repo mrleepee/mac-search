@@ -8,8 +8,16 @@ struct MacSearchApp: App {
 
     var body: some Scene {
         MenuBarExtra("Mac Search", systemImage: "magnifyingglass.circle.fill") {
-            Root(files: delegate.files, mail: delegate.mail)
-        }.menuBarExtraStyle(.window)
+            Root(files: delegate.files, mail: delegate.mail).frame(width: 740, height: 550)
+        }.menuBarExtraStyle(.window).commands {
+            // Without a window scene, SwiftUI leaves these out.
+            CommandGroup(replacing: .saveItem) {
+                Button("Close") { NSApp.keyWindow?.performClose(nil) }.keyboardShortcut("w")
+            }
+            CommandGroup(after: .toolbar) {
+                Button("Toggle Full Screen") { NSApp.keyWindow?.toggleFullScreen(nil) }.keyboardShortcut("f", modifiers: [.control, .command])
+            }
+        }
     }
 }
 
@@ -169,10 +177,9 @@ struct Palette: View {
                     ContentUnavailableView(model.loading ? "No matches yet" : "No matches", systemImage: "envelope",
                                            description: Text(model.loading ? "Still reading the export." : "Try a shorter search or remove a filter."))
                 } else {
-                    HStack(spacing: 0) {
-                        results.frame(width: 295)
-                        Divider()
-                        preview.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    HSplitView {
+                        results.frame(minWidth: 260, idealWidth: 360, maxWidth: 600)
+                        preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
                     }
                 }
             } else if model.loading {
@@ -185,7 +192,7 @@ struct Palette: View {
             Divider()
             footer
         }
-        .frame(width: 740, height: 504)
+        .frame(minWidth: 740, maxWidth: .infinity, minHeight: 504, maxHeight: .infinity)
         .onAppear { focused = true }
         .onChange(of: model.batch == nil) { _, empty in focused = !empty }
     }

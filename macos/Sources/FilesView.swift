@@ -18,12 +18,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func show() {
         if window == nil {
-            let made = NSWindow(contentViewController: NSHostingController(rootView: Root(files: files, mail: mail)))
+            let root = NSHostingController(rootView: Root(files: files, mail: mail))
+            root.sizingOptions = [.minSize]
+            let made = NSWindow(contentViewController: root)
             made.title = "Mac Search"
-            made.styleMask = [.titled, .closable, .miniaturizable]
+            made.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            made.collectionBehavior.insert(.fullScreenPrimary)
             made.isReleasedWhenClosed = false
             made.delegate = self
+            var size = NSSize(width: 1100, height: 720)
+            if let screen = NSScreen.main {
+                let room = made.contentRect(forFrameRect: screen.visibleFrame).size
+                size = NSSize(width: min(size.width, room.width), height: min(size.height, room.height))
+            }
+            made.setContentSize(size)
             made.center()
+            // Remembers the size and place from now on.
+            made.setFrameAutosaveName("search")
             window = made
         }
         // In the Dock and the app switcher while the window is open.
@@ -191,7 +202,7 @@ struct FilesView: View {
             Divider()
             footer
         }
-        .frame(width: 740, height: 504)
+        .frame(minWidth: 740, maxWidth: .infinity, minHeight: 504, maxHeight: .infinity)
         .onAppear { focused = true }
         .onChange(of: model.started) { focused = true }
     }
@@ -253,10 +264,9 @@ struct FilesView: View {
         if let error = model.error {
             ContentUnavailableView(error, systemImage: "text.magnifyingglass")
         } else if !model.reply.hits.isEmpty {
-            HStack(spacing: 0) {
-                results.frame(width: 360)
-                Divider()
-                preview.frame(maxWidth: .infinity, maxHeight: .infinity)
+            HSplitView {
+                results.frame(minWidth: 260, idealWidth: 360, maxWidth: 600)
+                preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
             }
         } else if let progress = model.progress {
             ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
