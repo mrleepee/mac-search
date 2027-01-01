@@ -150,8 +150,9 @@ enum Ranking {
         return 1.5 / (1 + max(0, now.timeIntervalSince(date)) / (90 * 86400))
     }
 
-    /// Keeps a source's own order among results that are otherwise alike.
-    private static func order(_ index: Int) -> Double { min(1, Double(index) * 0.01) }
+    /// Keeps a source's own order among results that are otherwise alike. Less than the point
+    /// between a name and a subject, so a long list cannot push a whole-word name below a message.
+    private static func order(_ index: Int) -> Double { min(0.5, Double(index) * 0.01) }
 
     /// Files that programs keep for themselves, such as caches and packages.
     static func isMachinery(_ path: String) -> Bool {

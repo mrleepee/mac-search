@@ -43,6 +43,7 @@ import Foundation
             FileHit(path: path, isFolder: false, size: 1, modified: now.addingTimeInterval(-days * 86400),
                     lines: lines.enumerated().map { .init(number: $0.offset + 1, text: $0.element) })
         }
+        // Both messages of the lease conversation match "lease" equally, and the newer one, the reply, then leads.
         let demo = try MailImport.demo()
         func mail(_ text: String) async throws -> [ResultGroup] { try await MailSearch(text).results(demo).groups }
         func order(_ names: [FileHit], _ inside: [FileHit], _ groups: [ResultGroup], _ terms: String...) -> [String] {
@@ -56,12 +57,12 @@ import Foundation
         let releases = (0..<100).map { file("/Users/a/Code/release-\($0).txt", days: 1) }
         let found = order(releases + [file("/Users/a/Docs/studio-lease.pdf")],
                           [file("/Users/a/Docs/terms.txt", lines: ["The lease ends in March."])], try await mail("lease"), "lease")
-        check(Array(found.prefix(3)) == ["studio-lease.pdf", "Studio lease renewal", "terms.txt"], "whole words in files and mail before parts of words")
+        check(Array(found.prefix(3)) == ["studio-lease.pdf", "Re: Studio lease renewal", "terms.txt"], "whole words in files and mail before parts of words")
         check(found.count == 103, "nothing is lost")
 
         let named = (0..<20).map { file("/Users/a/Docs/lease \($0).pdf", days: 1) }
         let crowd = order(named, [file("/Users/a/Docs/terms.txt", days: 2000, lines: ["the lease"])], try await mail("lease"), "lease")
-        check(crowd.prefix(5).contains("terms.txt") && crowd.prefix(5).contains("Studio lease renewal"), "each source is seen near the top")
+        check(crowd.prefix(5).contains("terms.txt") && crowd.prefix(5).contains("Re: Studio lease renewal"), "each source is seen near the top")
         check(crowd.count == 22 && Set(crowd).count == 22, "moved, not copied")
 
         let clause = order([file("/Users/a/clauses.txt", days: 1)], [file("/Users/a/Docs/contract.txt", lines: ["A break clause applies."])],
