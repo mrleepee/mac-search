@@ -1,7 +1,7 @@
 import Foundation
 
 /// Checks how questions find their passages and how answers are held to them. With the path of a built `fsearch`, also
-/// finds text files through the real engine. With `--ask` as well, puts twenty questions to the model on this Mac.
+/// finds text files through the real engine. With `--ask` as well, puts some questions to the model on this Mac.
 @main enum AnswerTests {
     struct Failed: Error { let label: String }
 
@@ -42,6 +42,7 @@ import Foundation
         let passages = first + second
         let kept = Answerer.check([(1, "giving two months' written notice"), (1, "the boiler was serviced"), (2, "three months' notice"), (9, "nothing of the kind")], passages)
         try check(kept.map(\.quote) == ["giving\ntwo months’ written notice", "The boiler was serviced"] && kept[1].passage.candidate.id == second[0].candidate.id, "only words that are there, wherever they are")
+        try check(first[0].place(of: "1,250").map { String(first[0].text[$0]) } == "£1,250", "an amount with its sign")
         try check(Answerer.check([(2, "boiler.txt")], passages).first?.quote == nil && Answerer.check([(1, "boiler.txt")], passages).isEmpty, "a name as proof")
         try check(Answerer.doubt("£1,250 a month", "rent?", [kept[0]]) == nil && Answerer.doubt("£1,350 a month", "rent?", [kept[0]]) != nil, "numbers that are not in the sources")
         let rows = Answer(text: "Two months.", sources: kept).rows
@@ -220,7 +221,14 @@ import Foundation
         ("Who borrowed Piranesi?", ["maya"]),
         ("What is Jonas allergic to?", ["walnut"]),
         ("Where can I turn the water off?", ["under the stairs", "stopcock"]),
+        ("Can I smoke in the flat?", ["no", "not"]),
+        ("Can I get my money back for the train tickets?", ["no", "cannot"]),
+        ("Do I need permission to redecorate?", ["yes", "consent"]),
+        ("What is the rent for Unit 7?", ["900"]),
         ("Who is my dentist?", []),
+        ("When was the roof last repaired?", []),
+        ("What is Ann’s phone number?", []),
+        ("Who is allergic to peanuts?", []),
         ("How much did the sofa cost?", []),
         ("What is my passport number?", []),
         ("When does the car insurance end?", []),

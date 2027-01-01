@@ -426,7 +426,7 @@ actor DocumentStore {
         for (row, text) in rows where seen.insert(row).inserted {
             var hit: FileHit?
             try database.run("SELECT path, size, modified FROM documents WHERE id = ?", .int(row / Self.span)) {
-                hit = FileHit(path: $0.text(0), isFolder: false, size: $0.int(1), modified: Date(timeIntervalSince1970: Double($0.int(2))))
+                hit = FileHit(path: $0.text(0), isFolder: false, size: $0.int(1), modified: $0.int(2) > 0 ? Date(timeIntervalSince1970: Double($0.int(2))) : nil)
             }
             guard let hit, !Self.isGone(hit.path) else { continue }
             found.candidates.append(Candidate(origin: .file(hit), page: Int(row % Self.span), text: Self.unspaced(text)))

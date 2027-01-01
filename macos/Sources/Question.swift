@@ -205,7 +205,11 @@ struct Passage: Sendable {
         guard words.count >= wanted.count else { return nil }
         for start in 0...(words.count - wanted.count) where words[start].folded == wanted[0] {
             if zip(words[start...], wanted).allSatisfy({ $0.folded == $1 }) {
-                return words[start].range.lowerBound..<words[start + wanted.count - 1].range.upperBound
+                var from = words[start].range.lowerBound, to = words[start + wanted.count - 1].range.upperBound
+                // An amount without its sign says less.
+                if from > text.startIndex, text[text.index(before: from)].isCurrencySymbol { from = text.index(before: from) }
+                if to < text.endIndex, text[to].isCurrencySymbol || text[to] == "%" { to = text.index(after: to) }
+                return from..<to
             }
         }
         return nil
