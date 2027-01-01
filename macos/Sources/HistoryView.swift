@@ -77,7 +77,9 @@ struct HistoryView: View {
 
     private func stamp(_ event: DocumentHistory.Event, _ history: DocumentHistory) -> String {
         let date = event.date.formatted(date: .abbreviated, time: .shortened)
-        return history.versions.count > 1 ? "\(date) · version \(event.version + 1) of \(history.versions.count)" : date
+        guard history.versions.count > 1 else { return date }
+        let final = if case .likely(event.version, _) = history.verdict { ", probably final" } else { "" }
+        return "\(date) · version \(event.version + 1) of \(history.versions.count)\(final)"
     }
 
     private func places(_ version: DocumentHistory.Version, _ history: DocumentHistory) -> some View {
@@ -119,7 +121,7 @@ struct HistoryView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("May belong to it").font(.headline)
             ForEach(history.maybe.prefix(20)) { maybe in
-                Text(maybe.shared.map { "In the same conversation, with \($0.formatted(.percent.precision(.fractionLength(0)))) of the wording" } ?? "A similar name. The contents differ and could not be compared")
+                Text(maybe.shared.map { "In the same conversation, with \($0.formatted(.percent.precision(.fractionLength(0)))) of the wording" } ?? "A similar name, but the wording could not be read to compare it")
                     .font(.caption).foregroundStyle(.secondary)
                 lines(maybe.version)
             }

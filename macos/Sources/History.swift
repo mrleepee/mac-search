@@ -353,7 +353,7 @@ struct DocumentHistory: Sendable {
         let leaders = highest(Array(versions.indices))
         if let word, let last = pool.last {
             let best = highest(pool), pick = best.count == 1 ? best[0] : last
-            signs.append((pick, pool.count > 1 ? "is the last of \(pool.count) named as \(word)" : "is named as \(word)"))
+            signs.append((pick, pool.count > 1 ? "is the last of \(pool.count) whose names say \(word)" : "says \(word) in its name"))
         }
         // `lease signed` need not have a number to come after `lease v3`.
         if leaders.count == 1, let top = numbers[leaders[0]], signs.first.map({ numbers[$0.version] != nil }) ?? true {
@@ -361,7 +361,7 @@ struct DocumentHistory: Sendable {
         }
         let last = versions.count - 1
         if let date = versions[last].since, versions[last - 1].since.map({ $0 < date }) ?? false {
-            signs.append((last, "is the newest, from \(day(date))"))
+            signs.append((last, "has the newest contents, from \(day(date))"))
         }
         guard let first = signs.first?.version else { return .unclear(["Nothing in the names or dates tells the versions apart."]) }
         guard signs.allSatisfy({ $0.version == first }) else { return .unclear(signs.map { "\(versions[$0.version].label) \($0.text)." }) }
@@ -373,7 +373,7 @@ struct DocumentHistory: Sendable {
         if let sent = versions.compactMap(\.lastSent).max(by: { $0.letter.sent! < $1.letter.sent! }), let date = sent.letter.sent {
             let to = sent.letter.recipients
             if versions[first].sendings.contains(where: { $0.id == sent.id }) {
-                reasons.append("It is also the last one sent" + (to.isEmpty ? "" : ", to \(to)") + " on \(day(date)).")
+                reasons.append("It was also the last one sent" + (to.isEmpty ? "" : ", to \(to)") + " on \(day(date)).")
             } else if let other = versions.first(where: { $0.sendings.contains { $0.id == sent.id } }) {
                 reasons.append("The last one sent was another: \(other.label)" + (to.isEmpty ? "" : ", to \(to)") + " on \(day(date)).")
             }
@@ -482,7 +482,7 @@ struct DocumentTracer: Sendable {
 
         // Each version may have names, sizes and conversations of its own to follow. So may a copy of one that was followed before.
         var families = Set<String>(), sizes = Set<Int>(), threads = Set<UInt64>()
-        for _ in 0..<5 {
+        for round in 0...5 {
             try Task.checkCancellation()
             let sure = Set(found.sure)
             var names: [DocumentName] = [], lengths = Set<Int>(), talks = Set<UInt64>()
@@ -499,6 +499,10 @@ struct DocumentTracer: Sendable {
             lengths = lengths.filter { sizes.insert($0).inserted }
             talks = talks.filter { threads.insert($0).inserted }
             if names.isEmpty, lengths.isEmpty, talks.isEmpty { break }
+            guard round < 5 else {
+                found.cut = true
+                break
+            }
 
             for name in names {
                 try Task.checkCancellation()
@@ -566,7 +570,7 @@ struct DocumentTracer: Sendable {
         counted(found.closed, "file that could not be opened", "files that could not be opened")
         counted(found.long, "message over 64 MB", "messages over 64 MB")
         if found.mailChanged { history.gaps.append("mail from an export that was moved or changed") }
-        if found.cut { history.gaps.append("some older files or messages, because too many have a similar name or size") }
+        if found.cut { history.gaps.append("some files or messages, because there were too many to compare") }
         return history
     }
 
