@@ -291,7 +291,7 @@ struct MailSearch: Sendable {
         results.threads = positions.count
 
         var wanted: [Int: [Int]] = [:]
-        for hit in page.lazy.flatMap { $0.hits }.prefix(limit) where known[Letter.id(chunk: Int(hit.chunk), entry: Int(hit.entry))] == nil {
+        for hit in page.lazy.flatMap({ $0.hits }).prefix(limit) where known[Letter.id(chunk: Int(hit.chunk), entry: Int(hit.entry))] == nil {
             wanted[Int(hit.chunk), default: []].append(Int(hit.entry))
         }
         var letters = known
@@ -311,8 +311,8 @@ struct MailSearch: Sendable {
         }
         for (id, hits) in page where results.shown < limit {
             let shown = hits.prefix(limit - results.shown).compactMap { hit -> Letter? in
-                var letter = letters[Letter.id(chunk: Int(hit.chunk), entry: Int(hit.entry))]
-                letter?.snippet = letter?.excerpt(highlights) ?? ""
+                guard var letter = letters[Letter.id(chunk: Int(hit.chunk), entry: Int(hit.entry))] else { return nil }
+                letter.snippet = letter.excerpt(highlights)
                 return letter
             }
             results.shown += shown.count

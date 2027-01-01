@@ -33,7 +33,8 @@ import Foundation
         check(try await search("after:2026-10-01").count == 1, "after")
         var twice = demo
         try twice.parse("From: Alex\nMessage-ID: <renewal@example.test>\n\nCopy", mailbox: "Archive", mbox: false)
-        check(try await twice.count == 4 && search("", in: twice, grouped: false).count == 3, "duplicate message ID")
+        let unique = try await search("", in: twice, grouped: false)
+        check(twice.count == 4 && unique.count == 3, "duplicate message ID")
         check(try await search("", newest: true)[0].letters[0].subject == "Your train tickets", "date sort")
         check(mail[0].mailURL?.scheme == "message" && mail[2].mailURL == nil, "Mail links require an ID")
         for bad in ["before:2026-02-30", "after:garbage", "subject:","from:\"Alex","has:remote"] {
@@ -59,7 +60,8 @@ import Foundation
         try raw.write(to: path, atomically: false, encoding: .utf8)
         try raw.write(to: eml, atomically: false, encoding: .utf8)
         let loaded = try await MailImport.load([package, eml])
-        check(try await loaded.count == 2 && letters(loaded)[0].subject == "Agenda for Monday", "Apple export and EML")
+        let notes = try await letters(loaded)
+        check(loaded.count == 2 && notes[0].subject == "Agenda for Monday", "Apple export and EML")
         check(try String(contentsOf: path, encoding: .utf8) == raw, "read-only import")
         try FileManager.default.removeItem(at: path)
         try FileManager.default.createSymbolicLink(at: path, withDestinationURL: eml)
@@ -70,12 +72,22 @@ import Foundation
         // Typing one character at a time never fails and ends on the full query.
         let typed = #"from:alex subject:"lease renewal" after:2026-09-01 has:attachment"#
         for end in 1...typed.count {
-            check(try await !search(String(typed.prefix(end)), typing: true).isEmpty, "typing \(typed.prefix(end))")
+            let prefix = String(typed.prefix(end))
+            let found = try await search(prefix, typing: true).flatMap(\.letters).map(\.id)
+            // Until its colon is typed, a field name is an ordinary word that the
+            // message need not contain, so it must match what a plain search finds.
+            let word = prefix.split(separator: " ").last.map(String.init) ?? ""
+            if prefix.last != " ", ["subject", "after", "has"].contains(where: { $0.hasPrefix(word) }) {
+                let plain = try await search(prefix).flatMap(\.letters).map(\.id)
+                check(found == plain, "typing \(prefix)")
+            } else {
+                check(!found.isEmpty, "typing \(prefix)")
+            }
         }
         check((try? MailSearch("after:2026-02-30", typing: true)) == nil, "typing reports a finished bad date")
 
-        check(Text.fold("CAFÉ Ångström Жук İ") == Text.fold("cafe angstrom жук i"), "fold case and accents")
-        check(Text.fold("e\u{301}a\u{AD}b\u{200B}c") == Array("eabc".utf8), "fold combining and invisible characters")
+        check(TextBytes.fold("CAFÉ Ångström Жук İ") == TextBytes.fold("cafe angstrom жук i"), "fold case and accents")
+        check(TextBytes.fold("e\u{301}a\u{AD}b\u{200B}c") == Array("eabc".utf8), "fold combining and invisible characters")
         check(MIME.date("Tue, 15 Sep 2026 11:00:00 +0530 (IST)") == MIME.date("15 Sep 2026 05:30 GMT"), "date zones")
         check(MIME.date("29 Feb 2024 00:00:00 +0000")?.timeIntervalSince1970 == 1709164800, "leap day")
         check(MIME.date("garbage") == nil, "bad date")

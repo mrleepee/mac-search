@@ -31,7 +31,7 @@ struct MIME {
                     values = [:]
                     return buffer.count
                 }
-                let end = Text.find(10, in: buffer, from: at) ?? buffer.count
+                let end = TextBytes.find(10, in: buffer, from: at) ?? buffer.count
                 if at == end {
                     flush()
                     return end + 1
@@ -43,7 +43,7 @@ struct MIME {
                     }
                 } else {
                     flush()
-                    if let colon = Text.find(58, in: buffer, from: at), colon < end {
+                    if let colon = TextBytes.find(58, in: buffer, from: at), colon < end {
                         let name = String(decoding: buffer[at..<colon], as: UTF8.self).lowercased()
                         if Self.wanted.contains(name), values[name] == nil {
                             key = name
@@ -166,7 +166,7 @@ struct MIME {
         let text = bytes[(mark + 3)..<close]
         switch bytes[mark + 1] {
         case 66, 98:
-            let bare = text.filter { $0 != 61 && !Text.isSpace($0) }
+            let bare = text.filter { $0 != 61 && !TextBytes.isSpace($0) }
             let padded = bare + [UInt8](repeating: 61, count: (4 - bare.count % 4) % 4)
             guard let data = Data(base64Encoded: Data(padded)) else { return nil }
             return (charset, Array(data), close + 2)
@@ -196,7 +196,7 @@ struct MIME {
                 continue
             }
             let gap = bytes[literal..<at]
-            if charset == nil || !gap.allSatisfy(Text.isSpace) {
+            if charset == nil || !gap.allSatisfy(TextBytes.isSpace) {
                 flush()
                 output += String(decoding: gap, as: UTF8.self)
             }
@@ -271,7 +271,7 @@ struct MIME {
         default: value = Self.decode(payload, charset)
         }
         let bytes = Array(value.utf8)
-        return Text.collapse(kind.hasPrefix("text/html") ? Self.strip(bytes) : bytes)
+        return TextBytes.collapse(kind.hasPrefix("text/html") ? Self.strip(bytes) : bytes)
     }
 
     /// Ranges of the parts between boundary lines. An unclosed last part, as
@@ -283,12 +283,12 @@ struct MIME {
             var open: Int?
             var at = 0
             while at < buffer.count {
-                let end = Text.find(10, in: buffer, from: at) ?? buffer.count
+                let end = TextBytes.find(10, in: buffer, from: at) ?? buffer.count
                 if buffer[at] == 45, end - at >= marker.count, buffer[at..<(at + marker.count)].elementsEqual(marker) {
                     var rest = buffer[(at + marker.count)..<end]
                     let closing = rest.starts(with: [45, 45])
                     if closing { rest = rest.dropFirst(2) }
-                    if rest.allSatisfy(Text.isSpace) {
+                    if rest.allSatisfy(TextBytes.isSpace) {
                         if let from = open { ranges.append((base + from)..<(base + at)) }
                         open = nil
                         if closing || ranges.count >= 256 { return }
@@ -331,13 +331,13 @@ struct MIME {
                 if byte == 60, closed, i + 1 < src.count {
                     if matches("!--", at: i + 1) {
                         var at = i + 4
-                        while let end = Text.find(62, in: src, from: at), !(src[end - 1] == 45 && src[end - 2] == 45) { at = end + 1 }
-                        i = (Text.find(62, in: src, from: at) ?? src.count) + 1
+                        while let end = TextBytes.find(62, in: src, from: at), !(src[end - 1] == 45 && src[end - 2] == 45) { at = end + 1 }
+                        i = (TextBytes.find(62, in: src, from: at) ?? src.count) + 1
                         continue
                     }
                     let next = src[i + 1]
                     if (next | 32) &- 97 < 26 || next == 47 || next == 33 || next == 63 {
-                        guard let end = Text.find(62, in: src, from: i + 1) else {
+                        guard let end = TextBytes.find(62, in: src, from: i + 1) else {
                             closed = false
                             continue
                         }
@@ -346,11 +346,11 @@ struct MIME {
                         }
                         i = end + 1
                         if let hidden {
-                            while let open = Text.find(60, in: src, from: i) {
+                            while let open = TextBytes.find(60, in: src, from: i) {
                                 i = open + 1
                                 if matches("/" + hidden, at: i) { break }
                             }
-                            i = (Text.find(62, in: src, from: i) ?? src.count) + 1
+                            i = (TextBytes.find(62, in: src, from: i) ?? src.count) + 1
                         } else { out.append(32) }
                         continue
                     }

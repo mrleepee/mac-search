@@ -2,7 +2,7 @@ import Foundation
 
 // Byte-level helpers for the mail index. Message text and queries go through
 // the same fold, so a search is a plain byte comparison.
-enum Text {
+enum TextBytes {
     /// Folded UTF-8 for scalars 0x80 to 0x1FFF: length in the low byte, then
     /// up to seven bytes of text. Combining marks fold to nothing.
     private static let table: [UInt64] = (UInt32(0x80)..<0x2000).map { code in
@@ -98,7 +98,7 @@ struct Needle: Sendable {
     let bytes: [UInt8]
     private let pivot: Int
 
-    init(_ term: String) { self.init(bytes: Text.fold(term)) }
+    init(_ term: String) { self.init(bytes: TextBytes.fold(term)) }
 
     /// Matches `text` as written, without folding.
     init(exactly text: String) { self.init(bytes: Array(text.utf8)) }

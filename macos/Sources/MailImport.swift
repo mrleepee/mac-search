@@ -115,12 +115,12 @@ struct MailScanner {
                 let used: Int = bytes.withUnsafeBufferPointer { buffer in
                     var at = 0
                     if midline {
-                        guard let end = Text.find(10, in: buffer, from: 0) else { return buffer.count }
+                        guard let end = TextBytes.find(10, in: buffer, from: 0) else { return buffer.count }
                         midline = false
                         at = end + 1
                     }
                     while at < buffer.count {
-                        guard let end = Text.find(10, in: buffer, from: at) else {
+                        guard let end = TextBytes.find(10, in: buffer, from: at) else {
                             // Read an incomplete line again with what follows it,
                             // unless it already fills the whole buffer.
                             if last { return buffer.count }
@@ -153,7 +153,7 @@ struct MailScanner {
     /// before the year. Ordinary sentences that start with From do not match.
     static func separator(_ line: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
         guard line.count < 1024, line.starts(with: [70, 114, 111, 109, 32]) else { return false }
-        let parts = line.split(whereSeparator: Text.isSpace).map { String(decoding: $0, as: UTF8.self) }
+        let parts = line.split(whereSeparator: TextBytes.isSpace).map { String(decoding: $0, as: UTF8.self) }
         guard parts.count >= 7, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(parts[2]),
               parts[3].utf8.count == 3, let day = Int(parts[4]), (1...31).contains(day) else { return false }
         let clock = parts[5].split(separator: ":")
@@ -205,7 +205,7 @@ final class MailChunk: Sendable {
                 let (text, consumed) = Self.unescape(raw, mbox: source.mbox)
                 let part = MIME(text[...])
                 guard part.headers["from"] != nil || part.headers["subject"] != nil else {
-                    if !text.allSatisfy(Text.isSpace) { skipped += 1 }
+                    if !text.allSatisfy(TextBytes.isSpace) { skipped += 1 }
                     continue
                 }
                 var files: [String] = []
@@ -217,17 +217,17 @@ final class MailChunk: Sendable {
                 let key = hash(mid.isEmpty ? "\(id) \(entries.count)" : mid)
 
                 let from = UInt32(heads.count)
-                Text.fold(part.header("from"), into: &heads)
+                TextBytes.fold(part.header("from"), into: &heads)
                 let fromEnd = UInt32(heads.count)
-                Text.fold(MailChunk.recipients(part), into: &heads)
+                TextBytes.fold(MailChunk.recipients(part), into: &heads)
                 let toEnd = UInt32(heads.count)
-                Text.fold(part.header("subject"), into: &heads)
+                TextBytes.fold(part.header("subject"), into: &heads)
                 let subjectEnd = UInt32(heads.count)
-                Text.fold(files.joined(separator: "\n"), into: &heads)
+                TextBytes.fold(files.joined(separator: "\n"), into: &heads)
                 let attachmentEnd = UInt32(heads.count)
-                Text.fold(MailChunk.account(part), into: &heads)
+                TextBytes.fold(MailChunk.account(part), into: &heads)
                 let bodyStart = UInt32(bodies.count)
-                Text.fold(body, into: &bodies)
+                TextBytes.fold(body, into: &bodies)
                 if body.isEmpty { missing += 1 }
                 if !files.isEmpty { names[entries.count] = files }
                 entries.append(Entry(
@@ -241,7 +241,7 @@ final class MailChunk: Sendable {
         }
         self.id = id
         self.source = source
-        mailbox = Text.fold(source.mailbox)
+        mailbox = TextBytes.fold(source.mailbox)
         // Copies drop the spare capacity left by growing the buffers.
         self.heads = heads.withUnsafeBufferPointer { Array($0) }
         self.bodies = bodies.withUnsafeBufferPointer { Array($0) }
@@ -265,7 +265,7 @@ final class MailChunk: Sendable {
     /// `consumed` is how much of `raw` produced the first `stop` bytes.
     static func unescape(_ raw: [UInt8], mbox: Bool, stop: Int = .max) -> (text: [UInt8], consumed: Int) {
         let plain = raw.withUnsafeBufferPointer {
-            Text.find(13, in: $0, from: 0) == nil && !(mbox && Self.escaped.found(in: $0, 0..<$0.count))
+            TextBytes.find(13, in: $0, from: 0) == nil && !(mbox && Self.escaped.found(in: $0, 0..<$0.count))
         }
         if plain { return (raw, min(raw.count, stop)) }
         var text: [UInt8] = []
