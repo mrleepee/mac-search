@@ -11,8 +11,9 @@ box searches file names, text inside files and an Apple Mail export together. Th
 [app guide](macos/README.md) covers setup, search syntax, privacy and limits.
 
 The [agent isolation pilot](docs/agent-pilot.md) is a separate Rust library
-interface for synthetic projects. Existing CLI and MCP access is unchanged.
-See the [roadmap](docs/private-agent-search.md) for planned approval controls.
+interface for synthetic projects. Existing CLI and MCP access is unchanged, and `fsearch mcp` never asks.
+To have agents ask for your approval in the app, use `fsearch agent` as the
+[app guide](macos/README.md#let-an-ai-agent-ask) describes. The [roadmap](docs/private-agent-search.md) has the full design.
 
 ## File search
 

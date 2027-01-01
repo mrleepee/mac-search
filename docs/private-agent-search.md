@@ -163,6 +163,8 @@ Enable name and content search for ordinary files. Keep every review-only result
 
 ### Phase 3 — Review results and documents · R4, R5, R6, R9
 
+**Built first, in the app.** [Agent approvals](../macos/README.md#let-an-ai-agent-ask) cover excerpts: an agent asks, the owner picks and redacts lines, and the agent collects them once. Everything needs approval, so it does not depend on phases 1 and 2. Still open: automatic results for ordinary files, per-agent folders, approving a whole document, and limits on what an agent gathers over many requests.
+
 Enable local review, one-use delivery and revocation. Use a native macOS menu-bar app for search, pending requests, preview, redaction and revocation. Keep details out of notifications.
 
 | Test | Pass condition |

@@ -22,8 +22,10 @@ swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,A
 "$output/ModelTests"
 swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers}.swift macos/Tests/AnswerTests.swift -o "$output/AnswerTests"
 "$output/AnswerTests"
+swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,Review,Approvals,AgentModel}.swift macos/Tests/ApprovalTests.swift -o "$output/ApprovalTests"
+"$output/ApprovalTests"
 cargo build --release --locked
-swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,Models,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
+swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,Models,Review,Approvals,AgentModel,AgentView,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
 plutil -lint macos/Info.plist
 cp macos/Info.plist "$app/Contents/Info.plist"
 # Replace, never overwrite: the indexer may be running from the old copy.

@@ -453,8 +453,8 @@ final class SearchModel: ObservableObject {
         files.documents.updated = { [weak self] in self?.refresh() }
         mail.updated = { [weak self] in self?.refresh() }
         // An answer must not outlive what it quotes.
-        mail.cleared = { [weak self] in self?.dismiss() }
-        files.forgotten = { [weak self] in self?.dismiss() }
+        mail.cleared = { [weak self] in self?.forget() }
+        files.forgotten = { [weak self] in self?.forget() }
         relays = [files.objectWillChange.sink { [weak self] in self?.objectWillChange.send() },
                   mail.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }]
     }
@@ -481,13 +481,11 @@ final class SearchModel: ObservableObject {
         guard let question = Question(query) else { return }
         dismiss()
         let usesFiles = scope != .mail, usesMail = scope == .all || scope == .mail
-        var finders = usesFiles ? files.finders : []
-        if usesMail, let batch = mail.batch { finders.append(.mail(batch)) }
+        let (finders, gaps) = places(files: usesFiles, mail: usesMail)
         guard !finders.isEmpty else {
             reply = .failed(usesMail && !usesFiles ? "Open exported mail first, then ask again." : "There is nothing to answer from yet. Index this Mac or open exported mail, then ask again.")
             return refresh()
         }
-        let gaps = gaps(files: usesFiles, mail: usesMail)
         reply = .working(.looking)
         opensFirst = nil
         notice = nil
@@ -509,6 +507,20 @@ final class SearchModel: ObservableObject {
                 refresh()
             } onCancel: { work.cancel() }
         }
+    }
+
+    /// Where to look for passages, and what that leaves out.
+    func places(files usesFiles: Bool = true, mail usesMail: Bool = true) -> (finders: [Answerer.Finder], gaps: [String]) {
+        var finders = usesFiles ? files.finders : []
+        if usesMail, let batch = mail.batch { finders.append(.mail(batch)) }
+        return (finders, gaps(files: usesFiles, mail: usesMail))
+    }
+
+    /// Called before mail is cleared or the text of documents is deleted.
+    var forgotten: () -> Void = {}
+    private func forget() {
+        forgotten()
+        dismiss()
     }
 
     /// What an answer cannot know about.
