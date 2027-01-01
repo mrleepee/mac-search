@@ -43,7 +43,9 @@ struct MIME {
                     }
                 } else {
                     flush()
-                    if let colon = TextBytes.find(58, in: buffer, from: at), colon < end {
+                    // Look no further than this line, or a long body is
+                    // searched again for every header without a colon.
+                    if let colon = buffer[at..<end].firstIndex(of: 58) {
                         let name = String(decoding: buffer[at..<colon], as: UTF8.self).lowercased()
                         if Self.wanted.contains(name), values[name] == nil {
                             key = name
@@ -122,6 +124,17 @@ struct MIME {
             }
             return String(decoding: bytes, as: UTF8.self)
         }
+    }
+
+    /// Tolerates missing padding, a cut-off end and text added after the end.
+    private static func base64(_ bytes: ArraySlice<UInt8>) -> Data {
+        if let data = Data(base64Encoded: Data(bytes), options: .ignoreUnknownCharacters) { return data }
+        var valid = bytes.prefix { $0 != 61 }.filter {
+            ($0 | 32) &- 97 < 26 || $0 &- 48 < 10 || $0 == 43 || $0 == 47
+        }
+        if valid.count % 4 == 1 { valid.removeLast() }
+        valid += [UInt8](repeating: 61, count: (4 - valid.count % 4) % 4)
+        return Data(base64Encoded: Data(valid)) ?? Data()
     }
 
     private static func hex(_ byte: UInt8) -> UInt8? {
@@ -213,7 +226,12 @@ struct MIME {
     }
 
     private func parameter(_ name: String, in value: String) -> String? {
-        for part in value.split(separator: ";").dropFirst() {
+        var quoted = false
+        let parts = value.split(omittingEmptySubsequences: false) { char in
+            if char == "\"" { quoted.toggle() }
+            return char == ";" && !quoted
+        }
+        for part in parts.dropFirst() {
             let pair = part.split(separator: "=", maxSplits: 1)
             guard pair.count == 2 else { continue }
             let key = String(pair[0]).trimmed.lowercased()
@@ -265,8 +283,7 @@ struct MIME {
         let value: String
         switch headers["content-transfer-encoding"]?.lowercased() {
         case "base64":
-            guard let data = Data(base64Encoded: Data(payload), options: .ignoreUnknownCharacters) else { return "" }
-            value = Self.decode(data, charset)
+            value = Self.decode(Self.base64(payload), charset)
         case "quoted-printable": value = Self.decode(Self.quoted(payload), charset)
         default: value = Self.decode(payload, charset)
         }

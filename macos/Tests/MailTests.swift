@@ -118,6 +118,27 @@ import Foundation
         check(shown[0].body == "From one two" && shown[0].attachments == ["big.bin"], "text before a large attachment")
         check(large.chunks[0].entries[0].length < 200, "attachment bytes are not read back")
 
+        // A long body must not be searched again for each malformed header.
+        let hostile = Array(("From: a\n" + String(repeating: "x\n", count: 120_000) + "\n" + String(repeating: "x", count: 8 << 20)).utf8)
+        let parsing = ContinuousClock().measure { check(MIME(hostile[...]).headers["from"] == "a", "malformed headers") }
+        check(parsing < .seconds(5), "malformed headers in linear time")
+        let marks = Letter(id: 0, messageID: "", sent: nil, from: "a", to: "", subject: "", body: "e" + String(repeating: "\u{301}", count: 50_000),
+                           account: "", mailbox: "", attachments: [])
+        check(marks.preview.unicodeScalars.count == 12000 && marks.shortened && marks.excerpt([]).unicodeScalars.count == 140, "bounded display text")
+        for (query, count) in [(#""Re: Studio lease""#, 1), (#"subject:"Re: Studio lease""#, 1), (#""at 08:30""#, 1), (#""https://example.test""#, 0)] {
+            check(try await search(query, grouped: false).count == count, "quoted colon \(query)")
+        }
+        check((try? MailSearch(":lease")) == nil && (try? MailSearch("nofield:lease")) == nil, "reject unknown fields")
+        var names: [String] = []
+        _ = MIME("Content-Disposition: attachment; filename=\"report;final.pdf\"; size=1\n\n").text(attachments: &names)
+        check(names == ["report;final.pdf"], "semicolon in attachment name")
+        for encoded in ["SGVsbG8", "SGVsbG8=\n-- \nlist footer", "SGVsbG8h\nS"] {
+            check(MIME("Content-Transfer-Encoding: base64\n\n" + encoded).text(attachments: &files).hasPrefix("Hello"), "damaged base64 \(encoded)")
+        }
+        var senders = MailImport()
+        try senders.parse("From  Tue Sep 15 11:00:00 2026\nFrom: A\n\nOne\nFrom  Tue Sep 15 11:00:00 2026\nFrom: B\n\nTwo\n", mailbox: "Empty", mbox: true)
+        check(senders.count == 2, "separator without a sender")
+
         // Paging covers the whole mailbox while totals stay complete.
         var pages = MailImport()
         try pages.parse(many, mailbox: "Many", mbox: true)
