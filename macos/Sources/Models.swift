@@ -205,7 +205,12 @@ final class FileModel: ObservableObject {
 
     func readDocuments() { Task { await library?.start() } }
     func readScansNow() { Task { await library?.readScansNow() } }
-    func forgetDocuments() { Task { await library?.forget() } }
+    func forgetDocuments() {
+        forgotten()
+        Task { await library?.forget() }
+    }
+    /// Called before the text of documents is deleted.
+    var forgotten: () -> Void = {}
 
     /// Where answers to a question may be.
     var finders: [Answerer.Finder] {
@@ -277,7 +282,11 @@ final class MailModel: ObservableObject {
     private var worker: Task<Void, Never>?
     private var reader: Task<Void, Never>?
 
+    /// Called when the mail on show goes.
+    var cleared: () -> Void = {}
+
     func clear() {
+        cleared()
         reader?.cancel()
         worker?.cancel()
         reader = nil
@@ -443,6 +452,9 @@ final class SearchModel: ObservableObject {
         files.inside.updated = { [weak self] in self?.refresh() }
         files.documents.updated = { [weak self] in self?.refresh() }
         mail.updated = { [weak self] in self?.refresh() }
+        // An answer must not outlive what it quotes.
+        mail.cleared = { [weak self] in self?.dismiss() }
+        files.forgotten = { [weak self] in self?.dismiss() }
         relays = [files.objectWillChange.sink { [weak self] in self?.objectWillChange.send() },
                   mail.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }]
     }
@@ -505,11 +517,12 @@ final class SearchModel: ObservableObject {
         if !usesFiles || !files.started { gaps.append("files") } else {
             if files.reading?.on == true, let reading = files.reading {
                 let waiting = reading.unread + reading.scans, closed = reading.locked + reading.failed + reading.denied + reading.away
+                if reading.error != nil { gaps.append("PDFs and scans, because of a problem with their index") }
                 if waiting > 0 { gaps.append("\(waiting) PDFs and scans still to be read") }
                 if closed > 0 { gaps.append("\(closed) PDFs and scans that could not be read in full") }
             } else { gaps.append("PDFs and scans") }
             if !files.fullDiskAccess { gaps.append("protected folders") }
-            gaps.append("Word and Excel files")
+            gaps += ["Word and Excel files", "text files in iCloud Drive or over 1 MB"]
         }
         if !usesMail || mail.batch == nil { gaps.append("mail") } else {
             if mail.loading { gaps.append("mail that is still being read") }

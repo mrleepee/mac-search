@@ -18,6 +18,8 @@ import Foundation
         try check(terms("Which emails were about the boiler's policies?") == ["boiler", "polic"], "endings")
         try check(terms("What is it about?").isEmpty && Question("?") == nil, "nothing to look for")
         try check(Question.asks("When is rent due?") && !Question.asks("rent") && !Question.asks("rent?") && !Question.asks("when is rent due"), "what Return asks")
+        try check(terms("taxes addresses cancelled planning fees billing") == ["tax", "address", "cancel", "plan", "fee", "bill"], "more endings")
+        try check(Question("taxes")!.terms[0].matches(TextBytes.fold("Taxes")) && !Question("taxes")!.terms[0].matches(TextBytes.fold("taxi")), "a short word and its plural")
         var question = Question("Is the lease ending?")!
         question.add(suggestions: ["Leases", "tenancy agreement", "the"])
         try check(question.terms.map(\.stem) == ["lease", "ending", "tenancy", "agreement"] && question.terms.map(\.suggested) == [false, false, true, true], "suggestions")
@@ -31,19 +33,19 @@ import Foundation
         let filler = String(repeating: "Ordinary words that say very little. ", count: 80)
         let long = filler + "\nThe deposit is £1,250.\n" + filler
         let deposit = Question("How much is the deposit for the flat?")!.terms
-        let best = Passage.best([Found(candidates: [file("notes.txt", filler), file("lease.txt", long), file("copy.txt", long)], counts: [2, 3], total: 10)], deposit)
+        let best = try Passage.best([Found(candidates: [file("notes.txt", filler), file("lease.txt", long), file("copy.txt", long)], counts: [2, 3], total: 10)], deposit)
         try check(best.first?.text.contains("£1,250.") == true && best[0].text.count < 1600, "the part that matters")
         try check(best.count { $0.text.contains("£1,250.") } == 1, "copies are read once")
-        try check(Passage.best([Found(candidates: (0..<9).map { file("\($0).txt", "deposit \($0) " + filler) }, counts: [9, 9], total: 9)], deposit, characters: 2000).count <= 2, "room in the model's view")
+        try check(try Passage.best([Found(candidates: (0..<9).map { file("\($0).txt", "deposit \($0) " + filler) }, counts: [9, 9], total: 9)], deposit, tokens: 800).count <= 2, "room in the model's view")
 
         // What an answer is held to.
-        let first = Passage.best([Found(candidates: [file("lease.pdf", "The tenant may end this lease by giving\ntwo months’ written notice. Rent is £1,250.", page: 3)], counts: [1], total: 1)], Question("lease notice")!.terms)
-        let second = Passage.best([Found(candidates: [file("boiler.txt", "One\nThe boiler was serviced in March.")], counts: [1], total: 1)], Question("boiler")!.terms)
+        let first = try Passage.best([Found(candidates: [file("lease.pdf", "The tenant may end this lease by giving\ntwo months’ written notice. Rent is £1,250.", page: 3)], counts: [1], total: 1)], Question("lease notice")!.terms)
+        let second = try Passage.best([Found(candidates: [file("boiler.txt", "One\nThe boiler was serviced in March.")], counts: [1], total: 1)], Question("boiler")!.terms)
         let passages = first + second
-        let kept = Answerer.check([(1, "giving two months' written notice"), (1, "the boiler was serviced"), (2, "three months' notice"), (9, "nothing of the kind")], passages)
+        let kept = Answerer.check([(1, "giving two months' written notice"), (1, "the boiler was serviced"), (2, "three months' notice"), (9, "nothing of the kind"), (1, "notice"), (1, "two months … ten years of notice")], passages, answer: "Ten years.")
         try check(kept.map(\.quote) == ["giving\ntwo months’ written notice", "The boiler was serviced"] && kept[1].passage.candidate.id == second[0].candidate.id, "only words that are there, wherever they are")
         try check(first[0].place(of: "1,250").map { String(first[0].text[$0]) } == "£1,250", "an amount with its sign")
-        try check(Answerer.check([(2, "boiler.txt")], passages).first?.quote == nil && Answerer.check([(1, "boiler.txt")], passages).isEmpty, "a name as proof")
+        try check(Answerer.check([(2, "boiler.txt")], passages, answer: "In boiler.txt").map(\.quote) == [nil] && Answerer.check([(1, "boiler.txt"), (2, "File"), (2, "in folder")], passages, answer: "In boiler.txt").isEmpty, "a name as proof")
         try check(Answerer.doubt("£1,250 a month", "rent?", [kept[0]]) == nil && Answerer.doubt("£1,350 a month", "rent?", [kept[0]]) != nil, "numbers that are not in the sources")
         let rows = Answer(text: "Two months.", sources: kept).rows
         guard case .file(let lease) = rows[0].item, case .file(let boiler) = rows[1].item else { throw Failed(label: "rows") }
@@ -81,6 +83,12 @@ import Foundation
         try mail.parse(letters, mailbox: "Inbox", mbox: true)
         let train = try await Answerer.Finder.mail(mail).run(Question("When does the Lisbon train leave?")!.terms)
         try check(train.candidates.first?.heading.contains("Rail Europe") == true && train.total == mail.count && train.counts.count == 3, "messages with any of the words, best first")
+
+        var crowd = MailImport()
+        try crowd.parse((0..<60).map { "From a@b.test Mon Jun 01 09:00:00 2026\nFrom: A <a@b.test>\nMessage-ID: <\($0)@b.test>\nDate: Mon, 7 Dec 2026 09:00:00 +0000\nSubject: Update \($0)\n\nThe current taxi is different.\n" }.joined()
+            + "From tom@b.test Mon Jun 01 09:00:00 2026\nFrom: Tom <tom@b.test>\nMessage-ID: <rent@b.test>\nDate: Mon, 1 Jun 2026 09:00:00 +0000\nSubject: Tax and rent\n\nRent is paid.\n", mailbox: "Inbox", mbox: true)
+        let rent = try await Answerer.Finder.mail(crowd).run(Question("What did Tom say about rent and tax?")!.terms)
+        try check(rent.candidates.count == 1 && rent.counts == [1, 1, 1], "words, and not letters inside other words")
 
         let tmp = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: tmp) }

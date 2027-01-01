@@ -217,7 +217,7 @@ struct Answerer: Sendable {
             }
         }
         try Task.checkCancellation()
-        let passages = Passage.best(found, terms)
+        let passages = try Passage.best(found, terms)
         guard !passages.isEmpty else { return answer }
 
         step(.reading(Set(passages.map(\.candidate.id)).count))
@@ -233,7 +233,7 @@ struct Answerer: Sendable {
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else { throw AnswerFailure("The model’s answer could not be read. Try asking in other words.") }
         let text = reply.answer.trimmed
         if reply.found, !text.isEmpty {
-            answer.sources = Self.check(reply.sources.map { ($0.passage, $0.quote) }, passages)
+            answer.sources = Self.check(reply.sources.map { ($0.passage, $0.quote) }, passages, answer: text)
             if answer.sources.isEmpty { answer.caution = "The model gave an answer, but not with words that are in your files or mail, so it is not shown." } else {
                 answer.text = text
                 answer.caution = Self.doubt(text, asked.text, answer.sources)
@@ -243,17 +243,27 @@ struct Answerer: Sendable {
         return answer
     }
 
+    /// The words that say what the parts of a heading are.
+    private static let labels = Set(["file", "in", "folder", "page", "changed", "email", "from", "to", "sent", "subject", "attached"].map { Array($0.utf8) })
+
+    /// One or two words are in every other text. They prove something only as a number, or as the answer itself.
+    private static func proves(_ quote: String, _ answer: String) -> Bool {
+        let words = Words(quote).all.map(\.folded)
+        return words.count > 2 || words.contains { $0.contains { $0 &- 48 < 10 } } || (!words.isEmpty && Passage.place(of: quote, in: answer) != nil)
+    }
+
     /// Keeps the quotes that really are in a passage, or in the line above it.
-    static func check(_ claims: [(passage: Int, quote: String)], _ passages: [Passage]) -> [Answer.Source] {
+    static func check(_ claims: [(passage: Int, quote: String)], _ passages: [Passage], answer: String) -> [Answer.Source] {
         var kept: [Answer.Source] = [], seen = Set<String>()
-        for claim in claims {
+        for claim in claims where proves(claim.quote, answer) {
             // The right words with the wrong number are still proof of where they are.
             let order = [claim.passage - 1].filter(passages.indices.contains) + passages.indices.filter { $0 != claim.passage - 1 }
             guard let source = order.lazy.compactMap({ index -> Answer.Source? in
                 let passage = passages[index]
                 if let at = passage.place(of: claim.quote) { return .init(passage: passage, quote: String(passage.text[at])) }
                 // Names and dates repeat, so only the passage that was named counts.
-                guard index == claim.passage - 1, Passage.place(of: claim.quote, in: passage.candidate.heading) != nil else { return nil }
+                guard index == claim.passage - 1, Passage.place(of: claim.quote, in: passage.candidate.heading) != nil,
+                      Words(claim.quote).all.contains(where: { !labels.contains($0.folded) }) else { return nil }
                 return .init(passage: passage, quote: nil)
             }).first else { continue }
             if seen.insert(source.passage.candidate.id + "\n\(source.passage.candidate.page ?? 0)\n" + (source.quote ?? "")).inserted { kept.append(source) }
@@ -291,10 +301,10 @@ extension Answerer.Finder {
                 try Task.checkCancellation()
                 // Letters and digits only, so nothing needs escaping.
                 let fields: [String: Any] = ["op": "grep", "q": "", "in": home, "ext": kinds.joined(separator: ","), "mode": "regex", "case": "insensitive",
-                                             "pattern": "\\b" + term.stem + (term.whole ? "\\b" : ""), "per_file": 1, "limit": limit, "budget_ms": 1500]
+                                             "pattern": "\\b" + (term.whole ? "(?:\(term.stem)|\(term.plural))\\b" : term.stem), "per_file": 1, "limit": limit, "budget_ms": 1500]
                 let reply = try FileRequest.reply(await send(JSONSerialization.data(withJSONObject: fields)))
                 found.counts.append(reply.hits.count)
-                found.partial = found.partial || reply.partial && reply.hits.count < limit || reply.unread > 0
+                found.partial = found.partial || reply.partial || reply.hits.count >= limit || reply.unread > 0
                 for hit in reply.hits where isOwn(hit.path, home) {
                     hits[hit.path] = hit
                     holds[hit.path, default: []].insert(index)
@@ -326,16 +336,29 @@ extension Answerer.Finder {
     /// Not in a hidden folder, and not kept by a program for itself.
     private static func isOwn(_ path: String, _ home: String) -> Bool {
         guard path.hasPrefix(home + "/") else { return false }
-        let inside = path.dropFirst(home.count).replacingOccurrences(of: "/Library/Mobile Documents/", with: "/").replacingOccurrences(of: "/Library/CloudStorage/", with: "/")
-        return !inside.split(separator: "/").contains { $0.hasPrefix(".") || $0 == "Library" || $0 == "node_modules" }
+        return !path.dropFirst(home.count).split(separator: "/").contains { $0.hasPrefix(".") || $0 == "Library" || $0 == "node_modules" }
     }
 
     /// The mail that is open.
     static func mail(_ mail: MailImport) -> Self {
         Self(name: "mail") { terms in
             struct Hit: Sendable { let chunk, entry: Int; let heads, all: UInt32; let sent: Double; let key: UInt64 }
-            // Text in the index is folded already. A space keeps short words from matching inside others.
-            let needles = terms.map { Needle(($0.whole ? " " : "") + $0.stem) }
+            let needles = terms.map { Needle($0.stem) }
+            @Sendable func inWord(_ byte: UInt8) -> Bool { byte >= 0x80 || byte &- 97 < 26 || byte &- 48 < 10 }
+            // Only at the start of a word: `rent` is in "different" and "current" too.
+            @Sendable func holds(_ index: Int, _ text: UnsafeBufferPointer<UInt8>, _ range: Range<Int>) -> Bool {
+                var from = range.lowerBound
+                while let at = needles[index].place(in: text, from..<range.upperBound) {
+                    if at == range.lowerBound || !inWord(text[at - 1]) {
+                        guard terms[index].whole else { return true }
+                        var end = at
+                        while end < range.upperBound, inWord(text[end]), end - at < 8 { end += 1 }
+                        if terms[index].matches(Array(text[at..<end])) { return true }
+                    }
+                    from = at + 1
+                }
+                return false
+            }
             let lanes = min(mail.chunks.count, max(1, ProcessInfo.processInfo.activeProcessorCount))
             let hits = try await withThrowingTaskGroup(of: [Hit].self) { group in
                 for lane in 0..<lanes {
@@ -347,10 +370,12 @@ extension Answerer.Finder {
                             chunk.heads.withUnsafeBufferPointer { heads in
                                 chunk.bodies.withUnsafeBufferPointer { bodies in
                                     for (number, entry) in chunk.entries.enumerated() {
+                                        // Nothing stands between the fields, so each is looked at on its own.
+                                        let edges = [entry.from, entry.fromEnd, entry.toEnd, entry.subjectEnd, entry.attachmentEnd].map(Int.init)
                                         var top: UInt32 = 0, all: UInt32 = 0
-                                        for (bit, needle) in needles.enumerated() {
-                                            if needle.found(in: heads, Int(entry.from)..<Int(entry.attachmentEnd)) { top |= 1 << bit }
-                                            else if needle.found(in: bodies, Int(entry.body)..<Int(entry.bodyEnd)) { all |= 1 << bit }
+                                        for bit in terms.indices {
+                                            if (0..<4).contains(where: { holds(bit, heads, edges[$0]..<edges[$0 + 1]) }) { top |= 1 << bit }
+                                            else if holds(bit, bodies, Int(entry.body)..<Int(entry.bodyEnd)) { all |= 1 << bit }
                                         }
                                         if top | all != 0 { hits.append(Hit(chunk: index, entry: number, heads: top, all: top | all, sent: entry.sent, key: entry.key)) }
                                     }

@@ -18,7 +18,13 @@ struct Question: Sendable {
             self.suggested = suggested
         }
 
-        func matches(_ word: [UInt8]) -> Bool { whole ? word == folded : word.starts(with: folded) }
+        /// The plural of a short word.
+        var plural: String { stem + (["s", "x", "z", "ch", "sh"].contains(where: stem.hasSuffix) ? "es" : "s") }
+
+        func matches(_ word: [UInt8]) -> Bool {
+            guard word.starts(with: folded) else { return false }
+            return !whole || word.count == folded.count || word == TextBytes.fold(plural)
+        }
     }
     private static let mostTyped = 12, mostSuggested = 8
     /// Words that say how something is asked, not what about.
@@ -55,9 +61,13 @@ struct Question: Sendable {
 
     /// Takes off common English endings, when enough is left.
     private static func stem(_ word: String) -> String {
-        for (ending, kept) in [("ies", 4), ("ing", 4), ("ed", 4), ("s", 4)] where word.hasSuffix(ending) && word.count - ending.count >= kept {
-            if ending == "s", ["ss", "us", "is"].contains(where: word.hasSuffix) { return word }
-            return String(word.dropLast(ending.count))
+        if ["ss", "us", "is"].contains(where: word.hasSuffix) { return word }
+        if ["xes", "sses", "ches", "shes"].contains(where: word.hasSuffix), word.count > 4 { return String(word.dropLast(2)) }
+        for (ending, kept) in [("ies", 4), ("ing", 4), ("ed", 4), ("s", 3)] where word.hasSuffix(ending) && word.count - ending.count >= kept {
+            let stem = word.dropLast(ending.count)
+            // planning, cancelled
+            let doubled = ending.first != "s" && ending != "ies" && stem.count > 4 && stem.last == stem.dropLast().last
+            return String(doubled ? stem.dropLast() : stem)
         }
         return word
     }
@@ -146,24 +156,35 @@ struct Passage: Sendable {
     private static let perSource = 3
 
     /// The pieces that hold most of the question's words, rare words counting for more.
-    static func best(_ found: [Found], _ terms: [Question.Term], most: Int = 10, characters: Int = 10_000) -> [Passage] {
+    static func best(_ found: [Found], _ terms: [Question.Term], most: Int = 10, tokens: Int = 6000) throws -> [Passage] {
         let total = Double(found.reduce(0) { $0 + $1.total })
         let weights = terms.indices.map { index in
             let count = Double(found.reduce(0) { $0 + ($1.counts.indices.contains(index) ? $1.counts[index] : 0) })
             return (terms[index].suggested ? 0.5 : 1) * log(1 + (total + 1) / (count + 1))
         }
-        var seen = Set<[[UInt8]]>(), used: [String: Int] = [:], left = characters
+        var seen = Set<[[UInt8]]>(), used: [String: Int] = [:], left = tokens
         var picked: [Passage] = []
-        for (passage, words) in found.flatMap(\.candidates).flatMap({ pieces($0, terms, weights) }).sorted(by: { $0.0.score > $1.0.score }) {
+        let all = try found.flatMap(\.candidates).flatMap {
+            try Task.checkCancellation()
+            return pieces($0, terms, weights)
+        }
+        for (passage, words) in all.sorted(by: { $0.0.score > $1.0.score }) {
             guard picked.count < most else { break }
             let id = passage.candidate.id
             // Copies of a file, and quoted replies.
-            guard used[id, default: 0] < perSource, passage.text.count <= left, seen.insert(words).inserted else { continue }
+            guard used[id, default: 0] < perSource, cost(passage) <= left, seen.insert(words).inserted else { continue }
             used[id, default: 0] += 1
-            left -= passage.text.count
+            left -= cost(passage)
             picked.append(passage)
         }
         return picked
+    }
+
+    /// Tokens, on the high side. Common words take one for about four letters, but each digit, sign and Chinese character may take its own.
+    private static func cost(_ passage: Passage) -> Int {
+        let scalars = (passage.candidate.heading + passage.text).unicodeScalars
+        let plain = scalars.count { $0 == " " || ($0.isASCII && $0.properties.isAlphabetic) }
+        return plain / 3 + (scalars.count - plain) + 8
     }
 
     private static func pieces(_ candidate: Candidate, _ terms: [Question.Term], _ weights: [Double]) -> [(Passage, [[UInt8]])] {
@@ -198,10 +219,15 @@ struct Passage: Sendable {
     func place(of quote: String) -> Range<String.Index>? { Self.place(of: quote, in: text) }
 
     static func place(of quote: String, in text: String) -> Range<String.Index>? {
-        // Of a quote with something left out, the longest part.
+        // A quote with something left out has every part in the text. The longest stands for it.
         let parts = quote.replacingOccurrences(of: "...", with: "…").split(separator: "…").map { Words(String($0)).all.map(\.folded) }
-        guard let wanted = parts.max(by: { $0.count < $1.count }), wanted.reduce(0, { $0 + $1.count }) >= 3 else { return nil }
-        let words = Words(text).all
+            .filter { !$0.isEmpty }
+        let words = Words(text).all, places = parts.map { place(of: $0, in: words, text) }
+        guard places.allSatisfy({ $0 != nil }), let longest = parts.indices.max(by: { parts[$0].count < parts[$1].count }) else { return nil }
+        return places[longest]
+    }
+
+    private static func place(of wanted: [[UInt8]], in words: [Words.Word], _ text: String) -> Range<String.Index>? {
         guard words.count >= wanted.count else { return nil }
         for start in 0...(words.count - wanted.count) where words[start].folded == wanted[0] {
             if zip(words[start...], wanted).allSatisfy({ $0.folded == $1 }) {

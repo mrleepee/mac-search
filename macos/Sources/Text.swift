@@ -114,17 +114,21 @@ struct Needle: Sendable {
     }
 
     func found(in buffer: UnsafeBufferPointer<UInt8>, _ range: Range<Int>) -> Bool {
-        guard !bytes.isEmpty else { return true }
-        guard range.count >= bytes.count, let base = buffer.baseAddress else { return false }
+        bytes.isEmpty || place(in: buffer, range) != nil
+    }
+
+    /// Where it first stands in `range`.
+    func place(in buffer: UnsafeBufferPointer<UInt8>, _ range: Range<Int>) -> Int? {
+        guard !bytes.isEmpty, range.count >= bytes.count, let base = buffer.baseAddress else { return nil }
         return bytes.withUnsafeBufferPointer { term in
             let end = range.upperBound - (term.count - 1 - pivot)
             var at = range.lowerBound + pivot
             while at < end, let hit = memchr(base + at, Int32(term[pivot]), end - at) {
                 let position = UnsafeRawPointer(hit) - UnsafeRawPointer(base)
-                if memcmp(base + position - pivot, term.baseAddress!, term.count) == 0 { return true }
+                if memcmp(base + position - pivot, term.baseAddress!, term.count) == 0 { return position - pivot }
                 at = position + 1
             }
-            return false
+            return nil
         }
     }
 }

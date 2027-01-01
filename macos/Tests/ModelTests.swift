@@ -149,6 +149,8 @@ import Foundation
         check(asked.prompt.contains("Sof\u{ED}a Ramos") && asked.prompt.contains("20 October 2026"), "the model sees who wrote and when")
         model.submit()
         check(model.notice != nil, "Return opens the source")
+        model.mail.load([])
+        check(model.reply == nil, "an answer goes with its mail")
         model.query = "When does the train leave Madrid"
         check(model.reply == nil && model.marks == nil, "typing goes back to searching")
         _ = try await names.answer(.success([]))

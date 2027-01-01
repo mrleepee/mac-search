@@ -26,7 +26,7 @@ Type a question that ends in a question mark and press Return, or choose **Ask**
 - **The model.** Answers need [Ollama](https://ollama.com) running, with a model on this disk: `ollama pull qwen3.5:4b`. The largest one that fits in a quarter of the memory is used. To choose another, run `defaults write com.mrleepee.mac-search answerModel NAME`.
 - **Privacy.** Questions and passages go to Ollama at `127.0.0.1`, past any proxy, and never to a model that Ollama lists as remote. They are not kept by Mac Search.
 - **Proof.** The model must quote its sources. A quote that is not in them is dropped, and an answer without any is not shown. Numbers that the sources do not have are pointed out. An answer can still be wrong, so read the marked words.
-- **What is read.** Notes and other plain text (`.txt`, `.md`, `.csv` and the like, the first 1 MB of each) in your home folder, PDFs and scans that have been read, and the mail that is open. The line under the answer says what was left out. **Names**, **Contents** and **Mail** narrow it down: the first two to files, the last to mail.
+- **What is read.** Notes and other plain text (`.txt`, `.md`, `.csv` and the like, up to 1 MB each) in your home folder but not in iCloud Drive, PDFs and scans that have been read, and the mail that is open. The line under the answer says what was left out. **Names**, **Contents** and **Mail** narrow it down: the first two to files, the last to mail.
 - **How.** Passages are found by their words, and by other words the model suggests, not by meaning. If nothing is found, try the words that the document would use.
 - **Checks.** `target/mail/AnswerTests target/release/fsearch --ask` puts questions about made-up papers to the model and prints its answers.
 

@@ -403,8 +403,9 @@ actor DocumentStore {
     func candidates(_ terms: [Question.Term], home: String) throws -> Found {
         try Task.checkCancellation()
         var found = Found(), rows: [(row: Int64, text: String)] = [], seen = Set<Int64>()
-        func expression(_ term: Question.Term) -> String { "\"" + term.stem + "\"" + (term.whole ? "" : "*") }
+        func expression(_ term: Question.Term) -> String { term.whole ? "(\"\(term.stem)\" OR \"\(term.plural)\")" : "\"\(term.stem)\"*" }
         for term in terms {
+            try Task.checkCancellation()
             var count = 0
             try database.run("SELECT count(*) FROM pages WHERE pages MATCH ?", .text(expression(term))) { count = Int($0.int(0)) }
             found.counts.append(count)
@@ -417,7 +418,8 @@ actor DocumentStore {
             try database.run("SELECT id FROM documents WHERE substr(path, ?) LIKE ? ORDER BY modified DESC LIMIT 5",
                              .int(Int64(home.unicodeScalars.count + 1)), .text("%" + term.stem + "%")) { if !named.contains($0.int(0)) { named.append($0.int(0)) } }
         }
-        for id in named.prefix(12) {
+        for id in named.prefix(6) {
+            try Task.checkCancellation()
             // Names and dates stand on the first page.
             try database.run("SELECT rowid, text FROM pages WHERE rowid = ?", .int(id * Self.span + 1)) { rows.append(($0.int(0), $0.text(1))) }
             try database.run("SELECT rowid, text FROM pages WHERE pages MATCH ? AND rowid BETWEEN ? AND ? ORDER BY rank LIMIT 3",
@@ -481,6 +483,8 @@ actor DocumentLibrary {
     private var store: DocumentStore?
     /// A second connection, so that a search never waits for a page to be saved.
     private var finder: DocumentStore?
+    /// A third, because looking for answers takes longer than a search.
+    private var asked: DocumentStore?
     private var worker: Task<Void, Never>?
     private var hurried = false
     private var status = DocumentStatus()
@@ -534,7 +538,7 @@ actor DocumentLibrary {
 
     private func connect() throws {
         let store = try DocumentStore(file)
-        (self.store, finder) = (store, try DocumentStore(file))
+        (self.store, finder, asked) = (store, try DocumentStore(file), try DocumentStore(file))
     }
 
     /// Recognise the waiting scans now.
@@ -558,7 +562,7 @@ actor DocumentLibrary {
         let ending = Task {
             await earlier?.value
             await worker?.value
-            (store, finder, hurried) = (nil, nil, false)
+            (store, finder, asked, hurried) = (nil, nil, nil, false)
             guard forgetting else { return }
             DocumentStore.remove(file)
             status = DocumentStatus()
@@ -755,9 +759,10 @@ actor DocumentLibrary {
 
     /// Pages that may answer a question. None while this is turned off.
     func candidates(_ terms: [Question.Term]) async throws -> Found {
-        guard let finder else { return Found() }
+        guard status.on else { return Found() }
+        guard let asked else { throw DocumentFailure(status.error ?? "The document index is not open.") }
         wake()
-        return try await finder.candidates(terms, home: home)
+        return try await asked.candidates(terms, home: home)
     }
 
     private func look(_ request: FileRequest) async throws -> FileReply {
