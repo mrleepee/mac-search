@@ -131,10 +131,13 @@ final class FileModel: ObservableObject {
     /// More matches may come from documents that are being read now.
     var growing: Bool { reading?.busy ?? false }
     private let client: FileClient
+    /// A connection of its own: looking for answers must not hold up the results.
+    private let answers: FileClient
 
     /// For checks: lookups that need no engine.
     init(names: Lookup, inside: Lookup, documents: Lookup = Lookup { _, _ in FileReply() }) {
         client = FileClient(executable: URL(fileURLWithPath: "/nonexistent"))
+        answers = client
         self.names = names
         self.inside = inside
         self.documents = documents
@@ -146,6 +149,7 @@ final class FileModel: ObservableObject {
         let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/fsearch")
         let client = FileClient(executable: engine)
         self.client = client
+        answers = FileClient(executable: engine)
         names = Lookup { try await client.answer($0, budget: $1) }
         // A connection of its own: names must not wait for files being read.
         let reader = FileClient(executable: engine)
@@ -202,6 +206,13 @@ final class FileModel: ObservableObject {
     func readDocuments() { Task { await library?.start() } }
     func readScansNow() { Task { await library?.readScansNow() } }
     func forgetDocuments() { Task { await library?.forget() } }
+
+    /// Where answers to a question may be.
+    var finders: [Answerer.Finder] {
+        guard started, let library else { return [] }
+        return [.files(home: FileManager.default.homeDirectoryForCurrentUser.path) { [answers] in try await answers.send($0) },
+                .init(name: "PDFs and scans") { try await library.candidates($0) }]
+    }
 
     func ask(names wanted: FileRequest?, inside text: FileRequest?, again: Bool = false) {
         names.ask(started ? wanted : nil, again: again)
@@ -388,6 +399,13 @@ final class MailModel: ObservableObject {
     }
 }
 
+/// Where a question stands.
+enum AnswerState: Sendable {
+    case working(Answerer.Step)
+    case done(Answer, unsearched: [String])
+    case failed(String)
+}
+
 /// The one search box: asks files and mail, and puts what they find in one list.
 @MainActor
 final class SearchModel: ObservableObject {
@@ -403,6 +421,10 @@ final class SearchModel: ObservableObject {
     private(set) var plan = SearchPlan("", scope: .all)
     let files: FileModel
     let mail = MailModel()
+    /// What has become of the question that was asked. nil while searching.
+    @Published private(set) var reply: AnswerState?
+    var answerer = Answerer()
+    private var answering: Task<Void, Never>?
     /// Opens a file. False when it cannot.
     var opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
@@ -439,7 +461,77 @@ final class SearchModel: ObservableObject {
         searched ? files.names.error ?? files.inside.error ?? files.documents.error ?? mail.error : plan.note ?? files.error ?? mail.error
     }
 
+    /// The words to mark in an answer's sources.
+    var marks: [String]? { if case .done(let answer, _)? = reply { answer.marks } else { nil } }
+
+    /// Answer the question in the box from files and mail.
+    func answer() {
+        guard let question = Question(query) else { return }
+        dismiss()
+        let usesFiles = scope != .mail, usesMail = scope == .all || scope == .mail
+        var finders = usesFiles ? files.finders : []
+        if usesMail, let batch = mail.batch { finders.append(.mail(batch)) }
+        guard !finders.isEmpty else {
+            reply = .failed(usesMail && !usesFiles ? "Open exported mail first, then ask again." : "There is nothing to answer from yet. Index this Mac or open exported mail, then ask again.")
+            return refresh()
+        }
+        let gaps = gaps(files: usesFiles, mail: usesMail)
+        reply = .working(.looking)
+        opensFirst = nil
+        notice = nil
+        refresh()
+        answering = Task { [answerer, finders] in
+            let (steps, feed) = AsyncStream.makeStream(of: Answerer.Step.self)
+            let work = Task.detached {
+                defer { feed.finish() }
+                return try await answerer.answer(question, finders) { feed.yield($0) }
+            }
+            await withTaskCancellationHandler {
+                for await step in steps where !Task.isCancelled { reply = .working(step) }
+                let result = await work.result
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .success(let answer): reply = .done(answer, unsearched: answer.gaps + gaps)
+                case .failure(let error): reply = .failed(error.localizedDescription)
+                }
+                refresh()
+            } onCancel: { work.cancel() }
+        }
+    }
+
+    /// What an answer cannot know about.
+    private func gaps(files usesFiles: Bool, mail usesMail: Bool) -> [String] {
+        var gaps: [String] = []
+        if !usesFiles || !files.started { gaps.append("files") } else {
+            if files.reading?.on == true, let reading = files.reading {
+                let waiting = reading.unread + reading.scans, closed = reading.locked + reading.failed + reading.denied + reading.away
+                if waiting > 0 { gaps.append("\(waiting) PDFs and scans still to be read") }
+                if closed > 0 { gaps.append("\(closed) PDFs and scans that could not be read in full") }
+            } else { gaps.append("PDFs and scans") }
+            if !files.fullDiskAccess { gaps.append("protected folders") }
+            gaps.append("Word and Excel files")
+        }
+        if !usesMail || mail.batch == nil { gaps.append("mail") } else {
+            if mail.loading { gaps.append("mail that is still being read") }
+            gaps.append("mail attachments")
+        }
+        return gaps
+    }
+
+    /// Back to the search results.
+    func dismiss() {
+        answering?.cancel()
+        answering = nil
+        guard reply != nil else { return }
+        reply = nil
+        (pinned, touched) = (false, false)
+        refresh()
+    }
+
     private func ask(again: Bool = false) {
+        answering?.cancel()
+        answering = nil
+        reply = nil
         plan = SearchPlan(query, scope: scope)
         pinned = false
         touched = false
@@ -461,6 +553,16 @@ final class SearchModel: ObservableObject {
 
     private func refresh() {
         guard !asking else { return }
+        if let reply {
+            // Search results that come in now are for when the answer is closed.
+            var found: [Row] = []
+            if case .done(let answer, _) = reply { found = answer.rows }
+            guard found.map(\.id) != rows.map(\.id) || found.isEmpty else { return }
+            edition += 1
+            rows = found
+            selected = rows.first?.id
+            return
+        }
         // Documents may be read for hours. What has been on show for a moment stays selected, whatever they bring.
         if complete, !rows.isEmpty, asked.timeIntervalSinceNow < -2 { pinned = true }
         // Taken in turn, so that a hundred matches in code do not push every document down.
@@ -517,7 +619,14 @@ final class SearchModel: ObservableObject {
     }
 
     /// Return: open the selected result, once the results match what was typed.
+    /// A question is asked first. Once it is answered, Return opens its source.
     func submit() {
+        switch reply {
+        case .working: return
+        case .done: if let row { open(row) }; return
+        case .failed: return answer()
+        case nil: if Question.asks(query) { return answer() }
+        }
         guard searched else { return }
         if quick, let row { open(row) } else { opensFirst = Date() }
     }

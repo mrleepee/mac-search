@@ -18,6 +18,12 @@ import Foundation
         }
     }
 
+    final class Switch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = ""
+        var prompt: String { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
+    }
+
     @MainActor static func main() async throws {
         var checks = 0
         func check(_ success: Bool, _ label: String) {
@@ -124,6 +130,34 @@ import Foundation
         check(model.rows.isEmpty, "no messages from the query before")
         model.query = "from:alex"
         try await until("mail again") { model.rows.count == 1 && model.problem == nil }
+
+        // A question, answered from the sample mail by a stand-in for the model.
+        let asked = Switch()
+        model.answerer = Answerer(model: { LocalModel(name: "stand-in") { _, prompt, _, _ in
+            guard prompt.contains("Passages:") else { return Data(#"{"words":["booking"]}"#.utf8) }
+            asked.prompt = prompt
+            return Data(#"{"found":true,"answer":"At 08:30.","sources":[{"passage":1,"quote":"Departure from Madrid at 08:30"}]}"#.utf8)
+        } })
+        model.scope = .all
+        model.query = "When does the train leave Madrid?"
+        check(model.reply == nil, "nothing is asked while typing")
+        model.submit()
+        try await until("an answer") { if case .done? = model.reply { true } else { false } }
+        guard case .done(let answer, let unsearched)? = model.reply else { fatalError("answer") }
+        check(answer.text == "At 08:30." && answer.caution == nil && unsearched.contains("mail attachments"), "the answer, and what it leaves out")
+        check(model.rows.count == 1 && model.row?.kind == .mail && model.marks?.first == "Departure from Madrid at 08:30", "its source is selected and marked")
+        check(asked.prompt.contains("Sof\u{ED}a Ramos") && asked.prompt.contains("20 October 2026"), "the model sees who wrote and when")
+        model.submit()
+        check(model.notice != nil, "Return opens the source")
+        model.query = "When does the train leave Madrid"
+        check(model.reply == nil && model.marks == nil, "typing goes back to searching")
+        _ = try await names.answer(.success([]))
+        _ = try await inside.answer(.success([]))
+        model.mail.clear()
+        model.answer()
+        check({ if case .failed? = model.reply { true } else { false } }(), "nothing to answer from")
+        model.dismiss()
+        check(model.reply == nil, "closed")
         print("Passed \(checks) search box checks")
     }
 }
