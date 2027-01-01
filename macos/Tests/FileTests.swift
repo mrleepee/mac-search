@@ -52,7 +52,7 @@ import Foundation
         print("Passed \(checks) file checks")
     }
 
-    static func live(_ engine: URL, in tmp: URL, _ check: (Bool, String) -> Void) async throws {
+    @MainActor static func live(_ engine: URL, in tmp: URL, _ check: @MainActor (Bool, String) -> Void) async throws {
         // The engine keeps its index under HOME. Short, because a socket path must be.
         let home = tmp.appendingPathComponent("h")
         let docs = home.appendingPathComponent("Docs")
