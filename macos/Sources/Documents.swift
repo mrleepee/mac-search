@@ -599,6 +599,8 @@ actor DocumentLibrary {
         } else {
             fields["path"] = "(?-i)^(?:" + paths.map(Self.escaped).joined(separator: "|") + ")$"
         }
+        // Every document is under home. Saying so gets an answer while the first index of the disk is still being built.
+        if !request.query.split(separator: " ").contains(where: { $0.hasPrefix("in:") }) { fields["in"] = home }
         if !["ext:", "type:", "*."].contains(where: request.query.contains) { fields["ext"] = (["pdf"] + DocumentScope.pictures).joined(separator: ",") }
         return try FileRequest.reply(await engine(JSONSerialization.data(withJSONObject: fields))).hits
     }

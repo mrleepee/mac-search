@@ -127,7 +127,7 @@ import PDFKit
         try await settled(reader, "changes are followed") { $0.read == 5 && $0.unread == 0 && $0.scans == 0 }
         try check(try await names(reader, "landlord consent") == ["consent.pdf"], "a renamed scan keeps its text")
         try check(try await names(reader, "parking permits") == ["lease.pdf"], "changed text")
-        try check(try await names(reader, "break clause") == ["rates (draft) [2].pdf"] && names(reader, "garden furniture").isEmpty, "old text is gone")
+        try check(try await (names(reader, "break clause"), names(reader, "garden furniture")) == (["rates (draft) [2].pdf"], []), "old text is gone")
 
         // Carries on after a restart, and while idle without being asked.
         await reader.stop()
@@ -136,7 +136,7 @@ import PDFKit
         reader = library(engine)
         await reader.resume()
         try await settled(reader, "scans are read while idle") { $0.read == 6 && $0.scans == 0 }
-        try check(try await names(reader, "radiators drained") == ["later.pdf"] && names(reader, "landlord consent") == ["consent.pdf"], "text survives a restart")
+        try check(try await (names(reader, "radiators drained"), names(reader, "landlord consent")) == (["later.pdf"], ["consent.pdf"]), "text survives a restart")
 
         if arguments.count > 1 { try await live(arguments[1], home, reader, { library($0, helper: $1) }, settled, check) }
 
@@ -161,13 +161,13 @@ import PDFKit
     }
 
     /// The same search with the real engine choosing the files and applying the filters.
-    static func live(_ executable: URL, _ home: URL, _ other: DocumentLibrary, _ library: (@escaping DocumentLibrary.Engine, URL) -> DocumentLibrary,
-                     _ settled: (DocumentLibrary, String, (DocumentStatus) -> Bool) async throws -> Void, _ check: (Bool, String) throws -> Void) async throws {
+    @MainActor static func live(_ executable: URL, _ home: URL, _ other: DocumentLibrary, _ library: (@escaping DocumentLibrary.Engine, URL) -> DocumentLibrary,
+                     _ settled: @MainActor (DocumentLibrary, String, (DocumentStatus) -> Bool) async throws -> Void, _ check: @MainActor (Bool, String) throws -> Void) async throws {
         await other.forget()
         setenv("HOME", home.path, 1)
         let client = FileClient(executable: executable)
+        let reader = library({ try await client.send($0) }, URL(fileURLWithPath: CommandLine.arguments[1]))
         do {
-            let reader = library({ try await client.send($0) }, URL(fileURLWithPath: CommandLine.arguments[1]))
             await reader.start()
             try await settled(reader, "read through the engine") { $0.read == 6 && $0.unread == 0 && $0.scans == 0 }
             func names(_ text: String) async throws -> [String] { try await reader.search(FileRequest(text, contents: true)!).hits.map(\.name).sorted() }
@@ -175,9 +175,11 @@ import PDFKit
             try check(try await names("landlord consent in:\(home.path)/Documents mtime:<7d") == ["consent.pdf"], "filters")
             try check(try await names("landlord consent in:\(home.path)/Work").isEmpty, "another folder")
             try check(try await names("landlord consent !*.pdf").isEmpty, "a file type left out")
-            try check(try await names("landlord consent path:consent") == ["consent.pdf"] && names("landlord consent path:lease").isEmpty, "the user's own path filter")
+            try check(try await (names("landlord consent path:consent"), names("landlord consent path:lease")) == (["consent.pdf"], []), "the user's own path filter")
             await reader.forget()
         } catch {
+            // First, or its next request would start the engine again.
+            await reader.forget()
             try? await client.stop()
             throw error
         }
