@@ -84,7 +84,7 @@ struct SearchView: View {
             Text("Find anything").font(.headline)
             Text("Type a few words, or quote a phrase. Names forgive small typos. Filters narrow it down.")
             Text("Files").font(.subheadline.bold())
-            Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb").font(.system(.body, design: .monospaced))
+            Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb\n'exact ^starts ends$ !without").font(.system(.body, design: .monospaced))
             Text("Mail").font(.subheadline.bold())
             Text("from:alex subject:\"lease renewal\"\nafter:2026-09-01 before:2026-10-01\nhas:attachment attachment:pdf").font(.system(.body, design: .monospaced))
             Text("A file filter leaves mail out, and a mail filter leaves files out. Return opens the selected result.").foregroundStyle(.secondary)
@@ -209,9 +209,11 @@ struct SearchView: View {
     @ViewBuilder private var content: some View {
         if !model.rows.isEmpty {
             HSplitView {
-                results.frame(minWidth: 280, idealWidth: 380, maxWidth: 600)
+                results.frame(minWidth: 340, idealWidth: 380, maxWidth: 600)
                 preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
             }
+        } else if !model.searched, let note = model.plan.note {
+            ContentUnavailableView("These filters exclude each other", systemImage: "text.magnifyingglass", description: Text(note))
         } else if let problem = model.problem {
             ContentUnavailableView(problem, systemImage: "text.magnifyingglass")
         } else if model.scope == .mail, mail.batch == nil, !mail.loading {
@@ -220,6 +222,8 @@ struct SearchView: View {
             welcome
         } else if !model.searched {
             ContentUnavailableView("Start typing", systemImage: "magnifyingglass", description: Text(hint))
+        } else if let progress = files.names.progress ?? files.inside.progress {
+            ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
         } else if !model.finished {
             ContentUnavailableView("No matches yet", systemImage: "magnifyingglass", description: Text("Still looking. Matches appear here when they are found."))
         } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial {
@@ -271,10 +275,12 @@ struct SearchView: View {
         ScrollViewReader { scroll in
             List(selection: Binding(get: { model.selected }, set: { model.choose($0) })) {
                 ForEach(model.rows) { row in
-                    switch row.item {
-                    case .file(let hit): line(hit).tag(row.id).onDrag { NSItemProvider(object: hit.url as NSURL) }
-                    case .mail(let group): line(group).tag(row.id)
-                    }
+                    Line {
+                        switch row.item {
+                        case .file(let hit): line(hit).onDrag { NSItemProvider(object: hit.url as NSURL) }
+                        case .mail(let group): line(group)
+                        }
+                    }.tag(row.id)
                 }
                 if mail.results.shown < mail.results.messages {
                     if model.scope == .mail {
@@ -292,6 +298,8 @@ struct SearchView: View {
                 if let row = model.rows.first(where: { ids.contains($0.id) }) { model.open(row) }
             }
             .onChange(of: model.selected) { _, id in if let id { scroll.scrollTo(id) } }
+            .onAppear { if let id = model.selected { scroll.scrollTo(id) } }
+            .id(model.edition)
         }
     }
 
@@ -424,7 +432,7 @@ struct SearchView: View {
     private func marked(_ value: String) -> Text {
         var result = AttributedString(value)
         for word in (mail.terms.isEmpty ? model.plan.terms : mail.terms).prefix(8) {
-            if let range = result.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) {
+            if let found = Highlight.range(of: word, in: value), let range = Range(found, in: result) {
                 result[range].backgroundColor = Color.orange.opacity(0.32)
             }
         }
@@ -459,4 +467,10 @@ struct SearchView: View {
         }
         return parts.joined(separator: " · ")
     }
+}
+
+/// A row of the list, built when it comes into view. Without a view of their own, all rows are built for every change, icons too.
+private struct Line<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { HStack(spacing: 0) { content() } }
 }

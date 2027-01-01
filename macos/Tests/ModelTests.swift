@@ -1,0 +1,106 @@
+import Foundation
+
+/// Checks what is selected, shown and opened while answers come in at different times.
+@main enum ModelTests {
+    /// A source that answers when told to.
+    actor Source {
+        private var waiting: [(FileRequest, CheckedContinuation<FileReply, any Error>)] = []
+        func ask(_ request: FileRequest) async throws -> FileReply {
+            try await withCheckedThrowingContinuation { waiting.append((request, $0)) }
+        }
+        /// Answers the oldest question, once it has been asked. Returns it.
+        func answer(_ result: Result<[FileHit], any Error>, partial: Bool = false) async throws -> FileRequest {
+            for _ in 0..<2000 where waiting.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            guard !waiting.isEmpty else { fatalError("nothing was asked") }
+            let (request, reply) = waiting.removeFirst()
+            reply.resume(with: result.map { FileReply(hits: $0, partial: partial) })
+            return request
+        }
+    }
+
+    @MainActor static func main() async throws {
+        var checks = 0
+        func check(_ success: Bool, _ label: String) {
+            guard success else { fatalError(label) }
+            checks += 1
+        }
+        func file(_ name: String, _ line: String? = nil) -> FileHit {
+            FileHit(path: "/Users/a/Docs/" + name, isFolder: false, size: 1, modified: nil, lines: line.map { [.init(number: 1, text: $0)] } ?? [])
+        }
+        let names = Source(), inside = Source()
+        let model = SearchModel(files: FileModel(names: Lookup { request, _ in try await names.ask(request) },
+                                                 inside: Lookup(pause: .milliseconds(1)) { request, _ in try await inside.ask(request) }))
+        var opened: [String] = []
+        model.opener = { opened.append($0.lastPathComponent); return true }
+        func until(_ label: String, _ done: () -> Bool) async throws {
+            for _ in 0..<2000 where !done() { try await Task.sleep(for: .milliseconds(5)) }
+            check(done(), label)
+        }
+        func top() -> String? { model.rows.first.map(\.id)?.components(separatedBy: "/").last }
+        func selected() -> String? { model.selected?.components(separatedBy: "/").last }
+
+        model.query = "lease"
+        _ = try await names.answer(.success([file("release.txt")]))
+        try await until("names first") { selected() == "release.txt" }
+        check(!model.finished, "text inside files is still to come")
+        _ = try await inside.answer(.success([file("terms.txt", "The lease ends.")]))
+        try await until("the best result is selected when it comes late") { selected() == "terms.txt" && top() == "terms.txt" }
+        check(model.finished && model.rows.count == 2, "finished")
+        model.submit()
+        check(opened == ["terms.txt"], "Return opens it")
+
+        model.query = "clause"
+        _ = try await names.answer(.success([file("c-l-a-use.txt")]))
+        _ = try await inside.answer(.success([]), partial: true)
+        try await until("files read in part are read again") { model.files.inside.looking && selected() == "c-l-a-use.txt" }
+        _ = try await inside.answer(.success([file("terms.txt", "a clause")]))
+        try await until("the second reading still selects the best result") { selected() == "terms.txt" && top() == "terms.txt" }
+
+        model.query = "leases"
+        _ = try await names.answer(.success([file("releases.txt"), file("b leases.txt")]))
+        try await until("two names") { model.rows.count == 2 && model.files.names.settled }
+        model.move(1)
+        let picked = model.selected, order = model.rows.map(\.id)
+        _ = try await inside.answer(.success([file("leases.txt", "leases")]))
+        try await until("a late result") { model.rows.count == 3 }
+        check(model.selected == picked && Array(model.rows.map(\.id).prefix(2)) == order, "nothing moves once a result is picked")
+
+        model.query = "first"
+        model.submit()
+        check(opened.count == 1, "Return waits for the answer")
+        _ = try await names.answer(.success([file("first.txt")]))
+        try await until("then opens it") { opened.last == "first.txt" }
+        _ = try await inside.answer(.success([]))
+
+        model.scope = .contents
+        model.query = "studio lease"
+        _ = try await inside.answer(.success([file("old.txt", "studio lease")]))
+        try await until("text in a file") { selected() == "old.txt" && model.files.inside.settled }
+        model.query = "studio"
+        check(selected() == "old.txt", "lines that still match stay")
+        model.submit()
+        check(opened.last == "first.txt", "but are not opened as the answer")
+        _ = try await inside.answer(.success([file("studio.txt", "studio"), file("old.txt", "studio lease")]))
+        try await until("the new answer is") { opened.last == "studio.txt" }
+
+        model.scope = .names
+        _ = try await names.answer(.success([]))
+        model.query = "indexing"
+        _ = try await names.answer(.failure(FileFailure.indexing("indexing: 1M")))
+        try await until("the first index") { model.files.names.progress != nil }
+        check(model.rows.isEmpty && !model.finished, "no claim of no matches while listing files")
+        _ = try await names.answer(.success([]))
+        try await until("then an answer") { model.finished && model.files.names.progress == nil }
+
+        model.scope = .mail
+        model.query = "from:alex"
+        model.mail.load([])
+        try await until("mail") { model.rows.count == 1 }
+        model.query = "from:alex after:2026-13-45"
+        try await until("a date that is not one") { model.problem != nil }
+        check(model.rows.isEmpty, "no messages from the query before")
+        model.query = "from:alex"
+        try await until("mail again") { model.rows.count == 1 && model.problem == nil }
+        print("Passed \(checks) search box checks")
+    }
+}

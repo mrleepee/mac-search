@@ -190,6 +190,10 @@ final class FileClient: @unchecked Sendable {
         }
     }
 
+    func answer(_ request: FileRequest, budget: Int?) async throws -> FileReply {
+        try FileRequest.reply(await send(request.encoded(budget: budget)))
+    }
+
     /// Stop the background indexer. The next request starts it again.
     func stop() async throws {
         try await onQueue { [self] in
