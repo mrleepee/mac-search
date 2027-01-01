@@ -13,8 +13,10 @@ swift_command macos/Tests/MailTests.swift -o "$output/MailTests"
 "$output/MailTests"
 swift_command macos/Sources/FileSearch.swift macos/Tests/FileTests.swift -o "$output/FileTests"
 "$output/FileTests"
+swift_command macos/Sources/{FileSearch,Combined}.swift macos/Tests/CombinedTests.swift -o "$output/CombinedTests"
+"$output/CombinedTests"
 cargo build --release --locked
-swift_command macos/Sources/{FileSearch,FilesView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
+swift_command macos/Sources/{FileSearch,Combined,Models,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
 plutil -lint macos/Info.plist
 cp macos/Info.plist "$app/Contents/Info.plist"
 # Replace, never overwrite: the indexer may be running from the old copy.

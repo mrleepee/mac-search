@@ -82,6 +82,8 @@ struct MailResults: Sendable {
 
 struct MailSearch: Sendable {
     enum Field: String, Sendable { case any = "", from, to, subject, body, attachment, account, mailbox }
+    /// Every filter name, `any` aside.
+    static let names: Set<String> = ["from", "to", "subject", "body", "attachment", "account", "mailbox", "after", "before", "has"]
     enum Filter: Sendable {
         case text(Field, Needle)
         case after(Double), before(Double), attached

@@ -1,6 +1,6 @@
 # Mac Search
 
-A menu-bar app that searches the files on this Mac and exported mail. This Apple Silicon preview runs on macOS 14 or later. Building it needs a Swift 6 toolchain and Rust. Build and open it from the repository root.
+An app that searches the files on this Mac and exported mail from one box. This Apple Silicon preview runs on macOS 14 or later. Building it needs a Swift 6 toolchain and Rust. Build and open it from the repository root.
 
 ```bash
 ./macos/build.sh --open
@@ -8,18 +8,27 @@ A menu-bar app that searches the files on this Mac and exported mail. This Apple
 
 The script runs the synthetic checks, builds the search engine and the menu-bar app in `target/mail` and applies a local ad hoc signature. It does not install a login item. Indexing starts when you ask for it. Once an index exists, opening the app also starts the background indexer.
 
-## Search files
+## Search everything
 
-The search window opens with the app. Closing it leaves the app in the menu bar: click the magnifying glass, or open the app again if the icon is hidden. Stay on **Files** and choose **Index this Mac**. Results update as you type. **Names** finds files and folders, **Contents** finds text inside them.
+The search window opens with the app. Closing it leaves the app in the menu bar: click the magnifying glass, or open the app again if the icon is hidden. Choose **Index this Mac** to add files and **Open exported mail** to add mail. The line under the box says what is being searched.
+
+Type `lease` and one list shows files with that name, files with that text inside, and mail about it, best first. Results update as you type. Text inside files joins in from three letters on, a moment after the rest. Messages of one conversation share a line.
+
+- **Order.** Whole words come before parts of words. A name or subject counts for more than text inside. Recent results move up a little, and files in caches, packages and system folders move down. The best result of each kind stays within the first five, unless it is a weak match.
+- **Filters.** A file filter such as `ext:pdf` leaves mail out. A mail filter such as `from:alex` leaves files out. With both, nothing can match, and the app says so.
+- **Look in.** **All** is the start. **Names**, **Contents** and **Mail** search one place only. **Mail** with nothing typed lists every message, and adds **Threads** and the sort order.
+- **Keys.** The arrow keys pick a result and Return opens it: a file in its app, a message in Apple Mail. Right-click a file for **Show in Finder** and **Copy path**, or drag it out.
+
+## Search files
 
 | Example | Finds |
 |---|---|
 | `invoice ext:pdf` | PDFs with invoice in the name |
 | `report in:~/Documents mtime:<7d` | Recent reports in one folder |
 | `type:image size:>5mb` | Large images |
-| `break clause in:~/Documents` with **Contents** | That phrase inside files |
+| `break clause in:~/Documents` | That phrase inside files in one folder |
 
-The [main README](../README.md#queries) lists every filter and what content search covers. With **Contents**, filters with a name (`ext:`, `in:`), `*.ext` and `!folder/` pick the files and everything else is text to find. `git:` filters need an `in:` folder. Use the arrow keys to pick a result and Return to open it. Right-click for **Show in Finder** and **Copy path**, or drag a result out.
+The [main README](../README.md#queries) lists every filter and what content search covers. To look inside files, filters with a name (`ext:`, `in:`), `*.ext` and `!folder/` pick the files and everything else is one phrase to find. `git:` filters need an `in:` folder.
 
 - **Full Disk Access.** macOS hides some folders from apps. To include them, add Mac Search under System Settings → Privacy & Security → Full Disk Access, then choose **Check again**. Grant it again after each rebuild, because the ad hoc signature changes.
 - **Background indexer.** The app starts the bundled `fsearch` daemon, which shares one index with the command line and its MCP server. It keeps running after **Quit** so the index stays current. Stop it with `target/release/fsearch stop`, also after a rebuild to move to the new version. If you installed the login agent with `fsearch install --login`, that copy does the indexing: it restarts after `stop`, and it is the one that needs Full Disk Access. The index is in `~/Library/Application Support/FSearch`.
@@ -27,14 +36,14 @@ The [main README](../README.md#queries) lists every filter and what content sear
 
 ## Search mail
 
-Choose **Mail** at the top of the window, then **Try sample mail**. Try `from:alex subject:"lease renewal" after:2026-09-01 has:attachment`. It should find Alex’s original message and the name of the PDF.
+Choose **Mail** beside the search box, then **Try sample mail**. Try `from:alex subject:"lease renewal" after:2026-09-01 has:attachment`. It should find Alex’s original message and the name of the PDF.
 
 ## Choose your own mail
 
 1. In Apple Mail, select a mailbox of any size and choose **Mailbox → Export Mailbox**. Save the export in a private local folder outside workspaces available to agents. The exported files remain on disk and are subject to existing filesystem permissions and other indexers.
-2. In Mac Search, choose **Open exported mail** or **Replace**. Select the exported .mbox package, a standard .mbox file or individual .eml messages. Multi-selection is supported. Each selection replaces all prior messages. You can search while a large export is still being read, and the results fill in.
+2. In Mac Search, choose **Open exported mail**, or **Mail → Replace** when mail is already open. Select the exported .mbox package, a standard .mbox file or individual .eml messages. Multi-selection is supported. Each selection replaces all prior messages. You can search while a large export is still being read, and the results fill in.
 3. Use **Open in Mail** on a message with a Message-ID to ask Apple Mail to locate the original. This depends on the message still being available in Mail. The preview does not read Mail’s private database.
-4. **Clear mail** removes the selection from the app. Quit to end the app. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. Mail search writes no message database, query history or search logs and provides no network or agent interface.
+4. **Mail → Clear mail** removes the selection from the app. Quit to end the app. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. Mail search writes no message database, query history or search logs and provides no network or agent interface.
 
 ## Mail search terms
 
