@@ -403,9 +403,14 @@ actor DocumentStore {
     static func place(_ pattern: String, in folded: String) -> Range<String.Index>? {
         let words = spaced(tidy(pattern)).folded.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
         guard !words.isEmpty else { return nil }
-        // Chinese and Japanese characters may be apart in the index and together on show.
-        let start = words[0].range(of: ideograph, options: .regularExpression) == nil ? #"(?<![\p{L}\p{N}])"# : ""
-        return folded.range(of: start + words.joined(separator: #"[^\p{L}\p{N}]*"#), options: .regularExpression)
+        // Chinese and Japanese characters are words of their own, and may be apart in the index and together on show.
+        func alone(_ word: String) -> Bool { word.range(of: ideograph, options: .regularExpression) != nil }
+        var wanted = alone(words[0]) ? "" : #"(?<![\p{L}\p{N}])"#
+        for (index, word) in words.enumerated() {
+            if index > 0 { wanted += #"[^\p{L}\p{N}]"# + (alone(word) || alone(words[index - 1]) ? "*" : "+") }
+            wanted += word
+        }
+        return folded.range(of: wanted, options: .regularExpression)
     }
 
     /// About two lines of `text` from a few words before `pattern`.
@@ -551,7 +556,13 @@ actor DocumentLibrary {
                 damaged = false
                 calm = 0
                 DocumentStore.remove(file)
-                do { try connect() } catch { status.error = error.localizedDescription }
+                do { try connect() } catch {
+                    // The old file is gone, so nothing may be saved until there is a new one.
+                    (damaged, status.error) = (true, error.localizedDescription)
+                    feed.yield(status)
+                    await rest(pause)
+                    continue
+                }
             }
             guard let store else { return }
             var unfinished = false

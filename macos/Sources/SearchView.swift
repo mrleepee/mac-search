@@ -316,7 +316,7 @@ struct SearchView: View {
     /// The text from just before the first match, so that a narrow row still shows it.
     private func near(_ text: String) -> String {
         guard let found = ([model.plan.terms.joined(separator: " ")] + model.plan.terms).lazy.compactMap({ Highlight.range(of: $0, in: text) }).first,
-              text.distance(from: text.startIndex, to: found.lowerBound) > 24 else { return text }
+              text.distance(from: text.startIndex, to: found.lowerBound) > 12 else { return text }
         let early = text.index(found.lowerBound, offsetBy: -12)
         let start = text[early..<found.lowerBound].firstIndex(of: " ").map { text.index(after: $0) } ?? found.lowerBound
         return "…" + text[start...]

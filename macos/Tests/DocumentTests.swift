@@ -50,6 +50,8 @@ import PDFKit
         let long = String(repeating: "filler words ", count: 40) + "the Café-Break, clause of 東京都庁 ends " + String(repeating: "more words ", count: 40)
         let extract = DocumentStore.extract(DocumentStore.spaced(long), "cafe break clau")
         try check(extract.contains("Café-Break, clause of 東京都庁 ends") && extract.hasPrefix("…") && extract.hasSuffix("…") && extract.count < 240, "extract around a match")
+        let apart = DocumentStore.extract("It falls apart. " + String(repeating: "filler ", count: 50) + "Each has a part to play.", "a part")
+        try check(apart.contains("has a part to play"), "extract at the words, not inside another")
 
         // A scan stopped part way carries on after the last page kept, and an index in use by another copy is left alone.
         do {
