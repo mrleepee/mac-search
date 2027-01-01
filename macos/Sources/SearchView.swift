@@ -236,6 +236,8 @@ struct SearchView: View {
             ContentUnavailableView("Start typing", systemImage: "magnifyingglass", description: Text(hint))
         } else if let progress = files.names.progress ?? files.inside.progress {
             ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
+        } else if Question.asks(model.query) {
+            ContentUnavailableView("Press Return to ask", systemImage: "questionmark.bubble", description: Text("A model on this Mac answers from your files and mail."))
         } else if !model.finished {
             ContentUnavailableView("No matches yet", systemImage: "magnifyingglass", description: Text("Still looking. Matches appear here when they are found."))
         } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial || files.documents.reply.partial {
