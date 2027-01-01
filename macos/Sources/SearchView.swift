@@ -435,6 +435,12 @@ struct SearchView: View {
             Button("Open") { model.open(row) }
             Button("Show in Finder") { model.reveal(hit) }
             Button("Copy path") { model.copyPath(hit) }
+            if !hit.isFolder {
+                Button("History") {
+                    model.choose(row.id)
+                    model.follow(.file(hit.path), name: hit.name)
+                }.help("Who sent this, where its copies are and which one is final")
+            }
         case .mail:
             Button("Open in Mail") { model.open(row) }
         }
@@ -443,7 +449,9 @@ struct SearchView: View {
     // MARK: Preview
 
     @ViewBuilder private var preview: some View {
-        if let row = model.row {
+        if let trace = model.trace {
+            HistoryView(model: model, trace: trace)
+        } else if let row = model.row {
             ScrollView {
                 Group {
                     switch row.item {
@@ -501,7 +509,13 @@ struct SearchView: View {
             }
             Divider()
             if !letter.attachments.isEmpty {
-                Label(letter.attachments.joined(separator: ", "), systemImage: "paperclip").foregroundStyle(.secondary)
+                ForEach(Array(letter.attachments.enumerated()), id: \.offset) { index, name in
+                    HStack {
+                        Label { marked(name) } icon: { Image(systemName: "paperclip") }.foregroundStyle(.secondary)
+                        Button("History") { model.follow(.attachment(letter.id, index), name: name) }.controlSize(.small)
+                            .help("Who sent this, where its copies are and which one is final")
+                    }
+                }
             }
             marked(letter.body.isEmpty ? "No message text available." : letter.preview).lineSpacing(4)
             if letter.shortened { Text("Preview shortened").foregroundStyle(.secondary) }

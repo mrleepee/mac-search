@@ -212,6 +212,12 @@ final class FileModel: ObservableObject {
     /// Called before the text of documents is deleted.
     var forgotten: () -> Void = {}
 
+    /// What tracing a document needs: the engine, once files are listed, and the program that reads PDFs.
+    var tracing: (engine: DocumentTracer.Engine?, helper: URL?) {
+        guard started, library != nil else { return (nil, nil) }
+        return ({ [answers] in try await answers.send($0) }, Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/DocumentReader"))
+    }
+
     /// Where answers to a question may be.
     var finders: [Answerer.Finder] {
         guard started, let library else { return [] }
@@ -415,13 +421,25 @@ enum AnswerState: Sendable {
     case failed(String)
 }
 
+/// The history of a document, in place of the preview.
+struct Trace: Sendable {
+    enum State: Sendable {
+        case working
+        case done(DocumentHistory)
+        case failed(String)
+    }
+    let name: String
+    let seed: DocumentSeed
+    var state = State.working
+}
+
 /// The one search box: asks files and mail, and puts what they find in one list.
 @MainActor
 final class SearchModel: ObservableObject {
     @Published var query = "" { didSet { if query != oldValue { ask() } } }
     @Published var scope = Scope.all { didSet { if scope != oldValue { ask() } } }
     @Published private(set) var rows: [Row] = []
-    @Published private(set) var selected: String?
+    @Published private(set) var selected: String? { didSet { if selected != oldValue { closeHistory() } } }
     /// Changes with the first row. The list is then made anew, because AppKit warns, and says it
     /// will one day stop the app, when many rows are put in above one that stays.
     private(set) var edition = 0
@@ -432,6 +450,14 @@ final class SearchModel: ObservableObject {
     let mail = MailModel()
     /// What has become of the question that was asked. nil while searching.
     @Published private(set) var reply: AnswerState?
+    /// The document being followed. nil shows the selected result.
+    @Published private(set) var trace: Trace?
+    private var tracing: Task<Void, Never>?
+    /// Replaced in checks.
+    var tracer: (SearchModel) -> DocumentTracer = { model in
+        let (engine, helper) = model.files.tracing
+        return DocumentTracer(engine: engine, mail: model.mail.batch, helper: helper)
+    }
     var answerer = Answerer()
     private var answering: Task<Void, Never>?
     /// Opens a file. False when it cannot.
@@ -520,6 +546,7 @@ final class SearchModel: ObservableObject {
     var forgotten: () -> Void = {}
     private func forget() {
         forgotten()
+        closeHistory()
         dismiss()
     }
 
@@ -543,6 +570,40 @@ final class SearchModel: ObservableObject {
         return gaps
     }
 
+    /// Show who sent a document, where its copies are and which one is final.
+    func follow(_ seed: DocumentSeed, name: String) {
+        closeHistory()
+        // The list may still be filling up. The selection, and with it the history, stays.
+        (pinned, touched) = (true, true)
+        opensFirst = nil
+        notice = nil
+        trace = Trace(name: name, seed: seed)
+        var gaps: [String] = []
+        if !files.started { gaps.append("files") } else {
+            if !files.fullDiskAccess { gaps.append("protected folders") }
+            gaps.append("folders that apps keep for themselves")
+        }
+        if mail.batch == nil { gaps.append("mail") } else if mail.loading { gaps.append("mail that is still being read") }
+        let tracer = tracer(self)
+        tracing = Task { [gaps] in
+            let work = Task.detached(priority: .userInitiated) { try await tracer.trace(seed) }
+            let result = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
+            guard !Task.isCancelled else { return }
+            switch result {
+            case .success(var history):
+                history.gaps += gaps
+                trace?.state = .done(history)
+            case .failure(let error): trace?.state = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func closeHistory() {
+        tracing?.cancel()
+        tracing = nil
+        if trace != nil { trace = nil }
+    }
+
     /// Back to the search results.
     func dismiss() {
         answering?.cancel()
@@ -556,6 +617,7 @@ final class SearchModel: ObservableObject {
     private func ask(again: Bool = false) {
         answering?.cancel()
         answering = nil
+        closeHistory()
         reply = nil
         plan = SearchPlan(query, scope: scope)
         pinned = false
@@ -658,14 +720,19 @@ final class SearchModel: ObservableObject {
 
     func open(_ row: Row) {
         switch row.item {
-        case .file(let hit):
-            if !opener(hit.url) { notice = "Could not open \(hit.name). It may have been moved or deleted." }
-        case .mail(let group):
-            guard let letter = group.letters.first else { return }
-            if mail.demo { notice = "Sample mail is not in Apple Mail." }
-            else if let url = letter.mailURL { mail.openMail(url) }
-            else { notice = "This message has no ID to find it by in Apple Mail." }
+        case .file(let hit): open(hit)
+        case .mail(let group): if let letter = group.letters.first { open(letter) }
         }
+    }
+
+    func open(_ hit: FileHit) {
+        if !opener(hit.url) { notice = "Could not open \(hit.name). It may have been moved or deleted." }
+    }
+
+    func open(_ letter: Letter) {
+        if mail.demo { notice = "Sample mail is not in Apple Mail." }
+        else if let url = letter.mailURL { mail.openMail(url) }
+        else { notice = "This message has no ID to find it by in Apple Mail." }
     }
 
     func reveal(_ hit: FileHit) { NSWorkspace.shared.activateFileViewerSelecting([hit.url]) }

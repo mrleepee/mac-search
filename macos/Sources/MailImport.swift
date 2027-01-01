@@ -171,6 +171,8 @@ final class MailChunk: Sendable {
         let offset: Int
         /// Bytes from `offset` that hold the headers and readable text.
         let length: Int
+        /// Bytes from `offset` to the end of the message, attachments included.
+        let span: Int
         let sent: Double
         /// Hashes of the message and thread identifiers.
         let key, thread: UInt64
@@ -188,11 +190,13 @@ final class MailChunk: Sendable {
     let bodies: [UInt8]
     let entries: [Entry]
     let attachments: [Int: [String]]
+    /// The size each attachment can have, in the same order.
+    let sizes: [Int: [ClosedRange<Int>]]
     let skipped, missing, scanned: Int
 
     init(id: Int, source: MailSource, messages: [Range<Int>]) throws {
         var heads: [UInt8] = [], bodies: [UInt8] = [], entries: [Entry] = []
-        var names: [Int: [String]] = [:]
+        var names: [Int: [String]] = [:], sizes: [Int: [ClosedRange<Int>]] = [:]
         var skipped = 0, missing = 0
         entries.reserveCapacity(messages.count)
         func hash(_ text: String) -> UInt64 {
@@ -210,9 +214,10 @@ final class MailChunk: Sendable {
                     if !text.allSatisfy(TextBytes.isSpace) { skipped += 1 }
                     continue
                 }
-                var files: [String] = []
+                var attached: [MIME.Attachment] = []
                 var end = part.payload.startIndex
-                let body = part.text(attachments: &files, end: &end)
+                let body = part.text(files: &attached, end: &end)
+                let files = attached.map(\.name)
                 let length = consumed == text.count ? end : Self.unescape(raw, mbox: source.mbox, stop: end).consumed
                 let mid = part.identifier("message-id") ?? ""
                 let root = part.identifier("references") ?? part.identifier("in-reply-to") ?? mid
@@ -231,9 +236,12 @@ final class MailChunk: Sendable {
                 let bodyStart = UInt32(bodies.count)
                 TextBytes.fold(body, into: &bodies)
                 if body.isEmpty { missing += 1 }
-                if !files.isEmpty { names[entries.count] = files }
+                if !files.isEmpty {
+                    names[entries.count] = files
+                    sizes[entries.count] = attached.map(\.size)
+                }
                 entries.append(Entry(
-                    offset: range.lowerBound, length: length,
+                    offset: range.lowerBound, length: length, span: range.count,
                     sent: MIME.date(part.header("date"))?.timeIntervalSince1970 ?? -.infinity,
                     key: key, thread: root.isEmpty ? key : hash(root),
                     from: from, fromEnd: fromEnd, toEnd: toEnd, subjectEnd: subjectEnd,
@@ -249,6 +257,7 @@ final class MailChunk: Sendable {
         self.bodies = bodies.withUnsafeBufferPointer { Array($0) }
         self.entries = entries
         attachments = names
+        self.sizes = sizes
         self.skipped = skipped
         self.missing = missing
         scanned = messages.reduce(0) { $0 + $1.count }
@@ -295,6 +304,16 @@ final class MailChunk: Sendable {
                       from: part.header("from"), to: Self.recipients(part), subject: part.header("subject"),
                       body: part.text(attachments: &ignored), account: Self.account(part),
                       mailbox: source.mailbox, attachments: attachments[index] ?? [])
+    }
+
+    /// Reads the files that came with one message, in the order of `attachments`. nil when it is too long to read whole.
+    func files(_ index: Int, read: (Int, Int) throws -> [UInt8]) throws -> [MIME.Attachment]? {
+        let entry = entries[index]
+        guard entry.span <= Self.messageLimit else { return nil }
+        let part = MIME(Self.unescape(try read(entry.offset, entry.span), mbox: source.mbox).text[...])
+        var files: [MIME.Attachment] = [], end = 0
+        _ = part.text(files: &files, end: &end)
+        return files
     }
 }
 
