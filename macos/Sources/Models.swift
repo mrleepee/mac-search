@@ -517,11 +517,11 @@ final class SearchModel: ObservableObject {
         if !usesFiles || !files.started { gaps.append("files") } else {
             if files.reading?.on == true, let reading = files.reading {
                 let waiting = reading.unread + reading.scans, closed = reading.locked + reading.failed + reading.denied + reading.away
-                if reading.error != nil { gaps.append("PDFs and scans, because of a problem with their index") }
                 if waiting > 0 { gaps.append("\(waiting) PDFs and scans still to be read") }
                 if closed > 0 { gaps.append("\(closed) PDFs and scans that could not be read in full") }
             } else { gaps.append("PDFs and scans") }
             if !files.fullDiskAccess { gaps.append("protected folders") }
+            if files.progress != nil || files.names.progress != nil { gaps.append("files that are still being listed") }
             gaps += ["Word and Excel files", "text files in iCloud Drive or over 1 MB"]
         }
         if !usesMail || mail.batch == nil { gaps.append("mail") } else {

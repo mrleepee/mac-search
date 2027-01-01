@@ -294,7 +294,7 @@ struct Answerer: Sendable {
 
 extension Answerer.Finder {
     /// Kinds of text file that people write for reading. Code would drown them.
-    static let kinds = ["txt", "text", "md", "markdown", "mdx", "rst", "org", "adoc", "tex", "csv", "tsv", "srt", "vtt"]
+    static let kinds = ["txt", "text", "md", "markdown", "mdx", "rst", "org", "tex", "csv", "tsv", "srt", "vtt"]
 
     /// Text files under home, through the search engine.
     static func files(home: String, _ send: @escaping @Sendable (Data) async throws -> Data) -> Self {
@@ -348,16 +348,23 @@ extension Answerer.Finder {
         Self(name: "mail") { terms in
             struct Hit: Sendable { let chunk, entry: Int; let heads, all: UInt32; let sent: Double; let key: UInt64 }
             let needles = terms.map { Needle($0.stem) }
-            @Sendable func inWord(_ byte: UInt8) -> Bool { byte >= 0x80 || byte &- 97 < 26 || byte &- 48 < 10 }
+            @Sendable func inWord(_ character: Character) -> Bool { character.isLetter || character.isNumber }
+            /// Whether a letter or digit ends just before `at`. Signs such as £ and ’ take several bytes, as é does.
+            @Sendable func follows(_ text: UnsafeBufferPointer<UInt8>, _ start: Int, _ at: Int) -> Bool {
+                guard at > start else { return false }
+                var from = at - 1
+                while from > start, at - from < 4, text[from] & 0xC0 == 0x80 { from -= 1 }
+                return String(decoding: text[from..<at], as: UTF8.self).last.map(inWord) ?? false
+            }
             // Only at the start of a word: `rent` is in "different" and "current" too.
             @Sendable func holds(_ index: Int, _ text: UnsafeBufferPointer<UInt8>, _ range: Range<Int>) -> Bool {
                 var from = range.lowerBound
                 while let at = needles[index].place(in: text, from..<range.upperBound) {
-                    if at == range.lowerBound || !inWord(text[at - 1]) {
+                    if !follows(text, range.lowerBound, at) {
                         guard terms[index].whole else { return true }
-                        var end = at
-                        while end < range.upperBound, inWord(text[end]), end - at < 8 { end += 1 }
-                        if terms[index].matches(Array(text[at..<end])) { return true }
+                        // Longer than any short word and its plural.
+                        let near = String(decoding: text[at..<min(at + 32, range.upperBound)], as: UTF8.self)
+                        if terms[index].matches(Array(near.prefix(while: inWord).utf8)) { return true }
                     }
                     from = at + 1
                 }

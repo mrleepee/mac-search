@@ -61,7 +61,7 @@ struct Question: Sendable {
 
     /// Takes off common English endings, when enough is left.
     private static func stem(_ word: String) -> String {
-        if ["ss", "us", "is"].contains(where: word.hasSuffix) { return word }
+        if word == "news" || ["ss", "us", "is"].contains(where: word.hasSuffix) { return word }
         if ["xes", "sses", "ches", "shes"].contains(where: word.hasSuffix), word.count > 4 { return String(word.dropLast(2)) }
         for (ending, kept) in [("ies", 4), ("ing", 4), ("ed", 4), ("s", 3)] where word.hasSuffix(ending) && word.count - ending.count >= kept {
             let stem = word.dropLast(ending.count)

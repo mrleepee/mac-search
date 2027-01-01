@@ -90,6 +90,16 @@ import Foundation
         let rent = try await Answerer.Finder.mail(crowd).run(Question("What did Tom say about rent and tax?")!.terms)
         try check(rent.candidates.count == 1 && rent.counts == [1, 1, 1], "words, and not letters inside other words")
 
+        func finds(_ word: String, in text: String) async throws -> Bool {
+            var mail = MailImport()
+            try mail.parse("From: A <a@b.test>\nSubject: Hello\n\n\(text)\n", mailbox: "Inbox", mbox: false)
+            return try await Answerer.Finder.mail(mail).run(Question(word)!.terms).counts == [1]
+        }
+        for (word, text) in [("1250", "£1250 due"), ("900", "pay 900€ now"), ("rent", "the “rent”"), ("rent", "bills—rent, gas"), ("tom", "Tom’s boiler"), ("car", "the car’s MOT"), ("vat", "(“VAT”)")] {
+            try check(try await finds(word, in: text), "\(word) beside a sign")
+        }
+        for (word, text) in [("rent", "c’est différent"), ("car", "a scar, and care"), ("art", "éart")] { try check(try await !finds(word, in: text), "\(word) inside a word") }
+
         let tmp = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: tmp) }
         // Short, because the engine's socket path must be.
