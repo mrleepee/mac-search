@@ -222,10 +222,12 @@ struct SearchView: View {
         ScrollViewReader { scroll in
             List(selection: Binding(get: { model.selected }, set: { model.choose($0) })) {
                 ForEach(model.rows) { row in
-                    switch row.item {
-                    case .file(let hit): line(hit).tag(row.id).onDrag { NSItemProvider(object: hit.url as NSURL) }
-                    case .mail(let group): line(group).tag(row.id)
-                    }
+                    Line {
+                        switch row.item {
+                        case .file(let hit): line(hit).onDrag { NSItemProvider(object: hit.url as NSURL) }
+                        case .mail(let group): line(group)
+                        }
+                    }.tag(row.id)
                 }
                 if mail.results.shown < mail.results.messages {
                     if model.scope == .mail {
@@ -400,4 +402,10 @@ struct SearchView: View {
         }
         return parts.joined(separator: " · ")
     }
+}
+
+/// A row of the list, built when it comes into view. Without a view of their own, all rows are built for every change, icons too.
+private struct Line<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { HStack(spacing: 0) { content() } }
 }
