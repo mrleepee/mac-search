@@ -22,6 +22,7 @@ struct DocumentName: Sendable, Equatable {
     private static let plain: Set<String> = [
         "copy", "revised", "updated", "edited", "edit", "amended", "new", "latest", "clean", "tracked", "redline", "comments", "commented",
     ]
+    private static let negating: Set<String> = ["not", "be", "half", "part", "partly", "nearly", "almost"]
 
     init(_ name: String) {
         var stem = name as NSString
@@ -51,9 +52,18 @@ struct DocumentName: Sendable, Equatable {
         }
         // From the end: `lease final (1)`. A word such as `new` at the start belongs to the name.
         while let last = parts.last {
-            if last.apart, last.text.count <= 2, !last.text.hasPrefix("0"), number(parts.count - 1) != nil, parts.count > 1 { parts.removeLast() }
-            else if take(last.text, anywhere: true) { parts.removeLast() }
-            else { break }
+            let before = parts.count - 2
+            // `2026-11` is a month, and `2026 (1)` a copy.
+            if before >= 0, last.apart, last.text.count <= 2, !last.text.hasPrefix("0"), number(before + 1) != nil, last.bracketed || number(before) == nil { parts.removeLast() }
+            else if take(last.text, anywhere: true) {
+                parts.removeLast()
+                // `not final`, `to be signed`
+                if let word = parts.last?.text.lowercased(), Self.negating.contains(word) {
+                    marks.insert(.draft)
+                    parts.removeLast()
+                    if word == "be", parts.last?.text.lowercased() == "to" { parts.removeLast() }
+                }
+            } else { break }
         }
         if let first = parts.first, take(first.text, anywhere: false) { parts.removeFirst() }
         // A final draft is a draft.
@@ -62,9 +72,9 @@ struct DocumentName: Sendable, Equatable {
     }
 
     /// Words and numbers. `apart`: something stands between this one and the one before.
-    private static func split(_ text: String) -> [(text: String, apart: Bool)] {
+    private static func split(_ text: String) -> [(text: String, apart: Bool, bracketed: Bool)] {
         enum Class { case lower, upper, digit, other }
-        var parts: [(text: String, apart: Bool)] = [], last = Class.other
+        var parts: [(text: String, apart: Bool, bracketed: Bool)] = [], last = Class.other
         let text = Array(text.precomposedStringWithCanonicalMapping)
         for (index, character) in text.enumerated() {
             var now: Class = character.isNumber ? .digit : character.isLetter ? (character.isUppercase ? .upper : .lower) : .other
@@ -73,10 +83,15 @@ struct DocumentName: Sendable, Equatable {
             defer { last = now }
             guard now != .other else { continue }
             let joins = last == now || (last == .upper && now == .lower)
-            if joins, !parts.isEmpty { parts[parts.count - 1].text.append(character) } else { parts.append((String(character), last == .other)) }
+            if joins, !parts.isEmpty { parts[parts.count - 1].text.append(character) } else {
+                parts.append((String(character), last == .other, index > 0 && text[index - 1] == "("))
+            }
         }
         return parts
     }
+
+    /// What may stand between two words, a version number included.
+    private static let between = "[^a-z0-9]{0,4}(?:(?:version|vers|ver|v|revision|rev)[^a-z0-9]{0,4}[0-9][0-9.]{0,8}[^a-z0-9]{0,4})?"
 
     /// For the engine: names that hold the words in order. nil when there is too little to go by.
     var pattern: String? {
@@ -84,12 +99,11 @@ struct DocumentName: Sendable, Equatable {
         return words.prefix(12).map { word in
             word.reduce(into: "") { out, character in
                 // Accents are stored in more than one way.
-                if !character.isASCII { out += ".{1,3}" } else {
-                    if !character.isLetter, !character.isNumber { out += "\\" }
-                    out.append(character)
-                }
+                let whole = String(character).precomposedStringWithCanonicalMapping, apart = String(character).decomposedStringWithCanonicalMapping
+                if character.isASCII, !character.isLetter, !character.isNumber { out += "\\" + whole }
+                else { out += Array(whole.utf8) == Array(apart.utf8) ? whole : "(?:\(whole)|\(apart))" }
             }
-        }.joined(separator: "[^a-z0-9]{0,4}")
+        }.joined(separator: Self.between)
     }
 }
 
@@ -145,13 +159,15 @@ struct DocumentText: Sendable {
 
     /// Every run of three words.
     private let runs: Set<UInt64>
+    /// Some of the document could not be read.
+    private(set) var partial = false
 
     /// nil when there are too few words to tell anything.
     init?(_ text: String) {
         var words: [UInt64] = [], word: UInt64 = 0
         func mix(_ hash: UInt64, _ next: UInt64) -> UInt64 { (hash ^ next) &* 0x100000001B3 }
         let start: UInt64 = 0xCBF29CE484222325
-        for byte in TextBytes.fold(DocumentStore.tidy(text)) + [32] {
+        for byte in TextBytes.fold(DocumentStore.spaced(DocumentStore.tidy(text))) + [32] {
             if byte >= 0x80 || byte &- 97 < 26 || byte &- 48 < 10 { word = mix(word == 0 ? start : word, UInt64(byte)) }
             else if word != 0 {
                 words.append(word)
@@ -179,12 +195,15 @@ struct DocumentText: Sendable {
         }
         if office.contains(kind) { return await convert(file).flatMap { Self(String(decoding: $0, as: UTF8.self)) } }
         guard kind == "pdf", let pages else { return nil }
-        var text = ""
+        var text = "", whole = false
         for await reply in pages.read(PageJob(path: file.path, scan: false, from: 1)) {
             if let page = reply.text { text += page + "\n" }
             if text.utf8.count > 4 << 20 { break }
+            whole = reply.end == .read
         }
-        return Self(text)
+        var found = Self(text)
+        found?.partial = !whole
+        return found
     }
 
     /// Apple’s converter, which comes with macOS. It runs apart from the app, so a broken file cannot harm it.
@@ -275,6 +294,16 @@ struct DocumentHistory: Sendable {
     var others = 0
     /// What was not looked at.
     var gaps: [String] = []
+    /// Worked out once, because there may be hundreds of copies.
+    private(set) var verdict = Verdict.same
+    /// Everything that can be dated, oldest first.
+    private(set) var events: [Event] = []
+
+    /// Call again after a change to `maybe`.
+    mutating func settle() {
+        verdict = judged()
+        events = dated()
+    }
 
     init(versions found: [Version], asked at: Int) {
         let order = found.indices.sorted { (found[$0].since ?? .distantPast, $0) < (found[$1].since ?? .distantPast, $1) }
@@ -299,10 +328,10 @@ struct DocumentHistory: Sendable {
             let date = twice ? versions[index].since.map { ", \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "" : ""
             versions[index].label = names[index] + date
         }
+        settle()
     }
 
-    /// Everything that can be dated, oldest first.
-    var events: [Event] {
+    private func dated() -> [Event] {
         var found: [(kind: Event.Kind, date: Date, title: String, detail: String, version: Int)] = []
         for version in versions {
             for sending in version.sendings {
@@ -331,15 +360,18 @@ struct DocumentHistory: Sendable {
     }
 
     /// Which version is final, as far as names, dates and mail tell. Signs that disagree are laid out, not weighed.
-    var verdict: Verdict {
-        guard versions.count > 1 else { return .same }
+    private func judged() -> Verdict {
+        guard versions.count > 1 else {
+            return maybe.isEmpty ? .same : .unclear([maybe.count == 1 ? "One more document may be a version of it. See below." : "\(maybe.count) more documents may be versions of it. See below."])
+        }
         func day(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .omitted) }
-        let marks = versions.map { version in
+        func told(_ version: Version) -> Set<DocumentName.Mark> {
             let marks = version.names.reduce(into: Set<DocumentName.Mark>()) { $0.formUnion(DocumentName($1).marks) }
             // A draft that somebody saved again as the final one.
             return marks.isDisjoint(with: [.final, .signed]) ? marks : marks.subtracting([.draft])
         }
-        let numbers = versions.map { $0.names.compactMap { DocumentName($0).version }.max { $0.lexicographicallyPrecedes($1) } }
+        func number(_ version: Version) -> [Int]? { version.names.compactMap { DocumentName($0).version }.max { $0.lexicographicallyPrecedes($1) } }
+        let marks = versions.map(told), numbers = versions.map(number)
         var signs: [(version: Int, text: String)] = []
 
         // A signed copy counts for more than one that is called final, and that for more than a number.
@@ -353,6 +385,11 @@ struct DocumentHistory: Sendable {
         let leaders = highest(Array(versions.indices))
         if let word, let last = pool.last {
             let best = highest(pool), pick = best.count == 1 ? best[0] : last
+            if pool.count > 1, best.count != 1 {
+                guard let late = versions[last].since, let early = versions[pool[pool.count - 2]].since, early < late else {
+                    return .unclear(["\(pool.count) versions say \(word) in their names, and neither numbers nor dates tell them apart."])
+                }
+            }
             signs.append((pick, pool.count > 1 ? "is the last of \(pool.count) whose names say \(word)" : "says \(word) in its name"))
         }
         // `lease signed` need not have a number to come after `lease v3`.
@@ -368,9 +405,24 @@ struct DocumentHistory: Sendable {
         if let mark = marks[first].contains(.draft) ? "a draft" : marks[first].contains(.old) ? "old" : nil {
             return .unclear(signs.map { "\(versions[first].label) \($0.text)." } + ["Its name also says that it is \(mark)."])
         }
+        // Something that could not be compared may still be the one that was signed, or a later one.
+        for other in maybe.map(\.version) {
+            let its = told(other), name = other.names.first ?? ""
+            let more = its.contains(.signed) && !marks[first].contains(.signed) ? "says signed in its name"
+                : its.contains(.final) && marks[first].isDisjoint(with: [.final, .signed]) ? "says final in its name"
+                : number(other).map { (numbers[first] ?? []).lexicographicallyPrecedes($0) } == true && word == nil ? "has a higher version number"
+                : (other.since ?? .distantPast) > (versions[first].since ?? .distantPast) ? "is newer" : nil
+            if let more { return .unclear(signs.map { "\(versions[first].label) \($0.text)." } + ["\(name.capped(300)) \(more), but it is not sure that it is a version of this document."]) }
+        }
+        let latest = versions.compactMap(\.lastSent).max { $0.letter.sent! < $1.letter.sent! }
+        // An older version that was sent after the newest was made may be the one agreed on.
+        if word == nil, let latest, let date = latest.letter.sent, date > versions[first].since ?? .distantFuture,
+           let other = versions.first(where: { $0.sendings.contains { $0.id == latest.id } }), other.id != first {
+            return .unclear(signs.map { "\(versions[first].label) \($0.text)." } + ["\(other.label) was sent after that, on \(day(date))."])
+        }
         var reasons = signs.map { "It \($0.text)." }
         if signs.count == 1, word == nil, leaders.isEmpty { reasons.append("No name says which one is final, so this goes by date alone.") }
-        if let sent = versions.compactMap(\.lastSent).max(by: { $0.letter.sent! < $1.letter.sent! }), let date = sent.letter.sent {
+        if let sent = latest, let date = sent.letter.sent {
             let to = sent.letter.recipients
             if versions[first].sendings.contains(where: { $0.id == sent.id }) {
                 reasons.append("It was also the last one sent" + (to.isEmpty ? "" : ", to \(to)") + " on \(day(date)).")
@@ -435,6 +487,10 @@ struct DocumentTracer: Sendable {
         var place: [Int] { [chunk, entry, index] }
     }
 
+    /// A file this large is opened for its name alone only when it could be compared.
+    private static let large = 100 << 20
+    private static let folder = "mac-search-history-"
+
     private enum Tie { case size, thread, name }
 
     /// What is known so far.
@@ -450,6 +506,7 @@ struct DocumentTracer: Sendable {
         /// Why the others were looked at.
         var ties: [Fingerprint: Tie] = [:]
         var away = 0, closed = 0, long = 0, bytes = 0
+        var large = Set<String>()
         var cut = false, mailChanged = false
         var problem: String?
     }
@@ -461,7 +518,9 @@ struct DocumentTracer: Sendable {
         var found = Found()
         let first: Fingerprint?
         switch seed {
-        case .file(let path):
+        case .file(let shown):
+            // The engine lists the file itself, and not links to it.
+            let path = Self.real(shown)
             await take([path], .name, pages, &found)
             first = found.copies[path]?.print
             if first == nil {
@@ -515,11 +574,11 @@ struct DocumentTracer: Sendable {
             }
             for size in lengths.sorted() {
                 try Task.checkCancellation()
-                // Mail may have added a line ending to plain text.
-                let hits = await list(["size": "\(max(1, size - 2))..\(size)"], &found)
+                // Mail may have added or taken a line ending of plain text.
+                let hits = await list(["size": "\(max(1, size - 2))..\(size + 2)"], &found)
                 await take(hits, .size, pages, &found)
             }
-            try await take(posts.filter { post in lengths.contains { post.size.contains($0) } }, .size, pages, &found)
+            try await take(posts.filter { post in lengths.contains { post.size.overlaps($0 - 2...$0 + 2) } }, .size, pages, &found)
             try await take(posts.filter { talks.contains($0.thread) && DocumentText.kinds.contains($0.name.kind) }, .thread, pages, &found)
 
             // A version may be closer to another version than to the one that was asked about.
@@ -558,16 +617,19 @@ struct DocumentTracer: Sendable {
         var history = DocumentHistory(versions: found.sure.map(version), asked: 0)
         for (print, tie) in found.ties where tie != .size && !found.sure.contains(print) {
             let shared = Self.closest(print, found)
-            if tie == .name, shared == nil { history.maybe.append(.init(version: version(print), shared: nil)) }
+            let partly = found.texts[print]?.partial == true || found.sure.allSatisfy { found.texts[$0]?.partial != false }
+            if tie == .name, shared == nil || partly { history.maybe.append(.init(version: version(print), shared: nil)) }
             else if tie == .name { history.others += 1 }
             // Went along in the same conversation, under another name.
             else if let shared, shared >= Self.alike { history.maybe.append(.init(version: version(print), shared: shared)) }
         }
         history.maybe.sort { ($0.version.since ?? .distantPast, $0.id) > ($1.version.since ?? .distantPast, $1.id) }
+        history.settle()
         func counted(_ count: Int, _ one: String, _ more: String) { if count > 0 { history.gaps.append("\(count) \(count == 1 ? one : more)") } }
         if let problem = found.problem { history.gaps.append(problem) }
         counted(found.away, "file that is only in iCloud", "files that are only in iCloud")
         counted(found.closed, "file that could not be opened", "files that could not be opened")
+        counted(found.large.subtracting(found.copies.keys).count, "large file with a similar name and another size", "large files with a similar name and another size")
         counted(found.long, "message over 64 MB", "messages over 64 MB")
         if found.mailChanged { history.gaps.append("mail from an export that was moved or changed") }
         if found.cut { history.gaps.append("some files or messages, because there were too many to compare") }
@@ -596,7 +658,13 @@ struct DocumentTracer: Sendable {
         var left = most
         for path in paths {
             if Task.isCancelled { return }
+            let kind = (path as NSString).pathExtension.lowercased()
             if !found.tried.contains(path) {
+                // Reading it would take long and say only that it is another one. If it is the same, its size leads to it.
+                if tie == .name, !found.copies.isEmpty || !found.sendings.isEmpty, !DocumentText.kinds.contains(kind), Self.size(path) > Self.large {
+                    found.large.insert(path)
+                    continue
+                }
                 guard left > 0 else {
                     found.cut = true
                     return
@@ -616,8 +684,8 @@ struct DocumentTracer: Sendable {
             }
             guard let print = found.copies[path]?.print else { continue }
             note(print, tie, &found)
-            if tie != .size, found.compared.insert(print).inserted {
-                found.texts[print] = await DocumentText.read(URL(fileURLWithPath: path), kind: (path as NSString).pathExtension.lowercased(), pages: pages)
+            if tie != .size, DocumentText.kinds.contains(kind), found.compared.insert(print).inserted {
+                found.texts[print] = await DocumentText.read(URL(fileURLWithPath: path), kind: kind, pages: pages)
             }
         }
     }
@@ -632,9 +700,24 @@ struct DocumentTracer: Sendable {
 
     private enum Opened { case gone, closed, read(DocumentHistory.Copy, Fingerprint, Int) }
 
+    private static func real(_ path: String) -> String {
+        guard let found = realpath(path, nil) else { return path }
+        defer { free(found) }
+        return String(cString: found)
+    }
+
+    private static func size(_ path: String) -> Int {
+        var about = stat()
+        return lstat(path, &about) == 0 ? Int(about.st_size) : 0
+    }
+
     private static func open(_ path: String) -> Opened {
-        let file = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard file >= 0 else { return errno == ENOENT || errno == ENOTDIR ? .gone : .closed }
+        // iCloud may have taken the file back just now. Reading it must fail then, and not download it.
+        _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer { _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT) }
+        let file = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        // A link is not a copy.
+        guard file >= 0 else { return [ENOENT, ENOTDIR, ELOOP].contains(errno) ? .gone : .closed }
         defer { close(file) }
         var about = stat()
         guard fstat(file, &about) == 0, about.st_mode & S_IFMT == S_IFREG else { return .closed }
@@ -714,7 +797,7 @@ struct DocumentTracer: Sendable {
         var left = most
         var wanted: [[Int]: [Post]] = [:], order: [[Int]] = []
         for post in posts {
-            if found.opened.contains(post.place), tie == .size || found.sendings[post.place].map({ found.compared.contains($0.print) }) ?? true {
+            if found.opened.contains(post.place), tie == .size || !DocumentText.kinds.contains(post.name.kind) || found.sendings[post.place].map({ found.compared.contains($0.print) }) ?? true {
                 if let print = found.sendings[post.place]?.print { note(print, tie, &found) }
                 continue
             }
@@ -742,9 +825,9 @@ struct DocumentTracer: Sendable {
                     let letter = try chunk.letter(message[1], read: read)
                     for post in posts where files.indices.contains(post.index) {
                         let data = files[post.index].data, print = Fingerprint(data)
-                        found.sendings[post.place] = (.init(letter: letter, name: files[post.index].name, index: post.index), print, data.count, post.thread)
+                        found.sendings[post.place] = (.init(letter: letter, name: files[post.index].name.capped(300), index: post.index), print, data.count, post.thread)
                         note(print, tie, &found)
-                        if tie != .size, found.compared.insert(print).inserted { texts.append((print, data, post.name.kind)) }
+                        if tie != .size, DocumentText.kinds.contains(post.name.kind), found.compared.insert(print).inserted { texts.append((print, data, post.name.kind)) }
                     }
                 }
             } catch is MailImport.Failure {
@@ -755,10 +838,18 @@ struct DocumentTracer: Sendable {
         }
     }
 
+    /// Remove what a comparison left behind when the app ended in the middle of it.
+    static func sweep() {
+        let files = FileManager.default, place = files.temporaryDirectory
+        for name in (try? files.contentsOfDirectory(atPath: place.path)) ?? [] where name.hasPrefix(folder) {
+            try? files.removeItem(at: place.appendingPathComponent(name))
+        }
+    }
+
     /// The readers take files, so an attachment is put in one for as long as that takes. Only this user can open it.
     private static func read(_ data: Data, _ kind: String, _ pages: PageReader?) async -> DocumentText? {
         guard DocumentText.kinds.contains(kind), kind != "pages" else { return nil }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mac-search-\(UUID().uuidString)")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(Self.folder + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("attachment." + kind)
         guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil,

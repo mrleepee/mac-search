@@ -37,7 +37,7 @@ struct HistoryView: View {
         case .same:
             (history.versions[0].copies.count + history.versions[0].sendings.count > 1 ? "Every copy found is the same" : "No other copy was found", "equal.circle", [])
         case .likely(let pick, let reasons): ("Probably final: \(history.versions[pick].label)", "checkmark.seal", reasons)
-        case .unclear(let reasons): ("No version is clearly final", "questionmark.circle", reasons)
+        case .unclear(let reasons): (history.versions.count == 1 ? "Only one version is certain" : "No version is clearly final", "questionmark.circle", reasons)
         }
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: icon).foregroundStyle(.tint)
@@ -49,11 +49,10 @@ struct HistoryView: View {
     }
 
     @ViewBuilder private func events(_ history: DocumentHistory) -> some View {
-        let events = history.events
-        if !events.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
+        if !history.events.isEmpty {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 Text("What happened").font(.headline)
-                ForEach(events) { event in
+                ForEach(history.events) { event in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Image(systemName: icon(event.kind)).foregroundStyle(.secondary).frame(width: 18)
                         VStack(alignment: .leading, spacing: 1) {
@@ -63,7 +62,7 @@ struct HistoryView: View {
                         }
                     }
                 }
-            }.fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -83,13 +82,13 @@ struct HistoryView: View {
     }
 
     private func places(_ version: DocumentHistory.Version, _ history: DocumentHistory) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        LazyVStack(alignment: .leading, spacing: 8) {
             if history.versions.count > 1 {
                 Text("Version \(version.id + 1) of \(history.versions.count): \(version.label)").font(.headline)
                 if version.id == history.asked { Text("The one you asked about").font(.caption).foregroundStyle(.secondary) }
             } else { Text("Where it is").font(.headline) }
             lines(version)
-        }.fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder private func lines(_ version: DocumentHistory.Version) -> some View {

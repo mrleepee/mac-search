@@ -34,12 +34,12 @@ Type a question that ends in a question mark and press Return, or choose **Ask**
 
 Select a file and choose **History**, or choose **History** beside an attachment of a message. Mac Search shows who sent the document and to whom, where its copies are, its other versions, and which one is probably final. **Back** (⌘[) returns to the result.
 
-- **Copies** are found by their contents, so a copy under another name counts too. Line endings of plain text do not matter.
+- **Copies** are found by their contents, so a copy under another name counts too. Plain text with other line endings counts as the same, but is found only under a similar name.
 - **Versions** have a similar name, such as `lease v2` and `Lease signed (1)`, and share at least half of their wording. PDF, Word, RTF, OpenDocument and plain text can be compared with each other. Scans, Pages and Excel files, pictures and very short texts cannot, so those with a similar name are listed under **May belong to it**. So are similar documents with another name from the same conversation.
-- **Which is final** goes by names (signed, then final, then the version number), dates and what was sent last. When these disagree, no version is named and the signs are listed. It is a guess from the outside: nobody can tell from a file whether it was agreed.
+- **Which is final** goes by names (signed, then final, then the version number), and dates. When these disagree, no version is named and the signs are listed. That is also so when something that could not be compared, such as a signed scan, may be the final one, or when an unsigned older version was sent later. It is a guess from the outside: nobody can tell from a file whether it was agreed.
 - **Dates** are those of the files. Copying or restoring a file can change them.
-- **Limits.** Papers that repeat, such as a monthly `statement.pdf`, can look like versions of one document. Deleted copies are not known. At most 400 files and 400 messages are opened at each step, newest first, and no message over 64 MB. The last line says what was not looked at.
-- **Privacy.** Everything happens on this Mac and nothing is kept. To compare the text of an attachment, it is put in a temporary file that only your user account can read, and removed straight after.
+- **Limits.** Papers that repeat, such as a monthly `statement.pdf` or `Invoice 12` and `Invoice 13`, can look like versions of one document. Deleted copies are not known. At most 400 files and 400 messages are opened at each step, newest first, and no message over 64 MB. Files over 100 MB that hold no text are compared only when they have the same size. The last line says what was not looked at.
+- **Privacy.** Everything happens on this Mac and nothing is kept. To compare the text of an attachment, it is put in a temporary file that only your user account can read, and removed straight after, or when Mac Search next opens if it was stopped in the middle.
 - **Checks.** `target/mail/HistoryTests target/mail/DocumentReader target/release/fsearch` follows made-up documents through made-up files and mail, and asks the real engine.
 
 ## Let an AI agent ask

@@ -43,7 +43,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     var searchView: SearchView { SearchView(model: search, agents: agents) { [weak self] in self?.showAgents() } }
 
+    func applicationWillTerminate(_ notification: Notification) { DocumentTracer.sweep() }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DocumentTracer.sweep()
         search.forgotten = { [agents] in agents.withdraw(sources: true) }
         agents.arrived = { [weak self] in self?.tell($0) }
         // Asked for when there is a use for it.

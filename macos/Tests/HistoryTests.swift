@@ -35,10 +35,11 @@ import PDFKit
         for name in ["studio-lease.docx", "Studio Lease (1).pdf", "StudioLease_v2.docx", "studio lease final.docx", "DRAFT studio lease.doc", "studio lease v1.2 signed copy 3.pdf", "studio-lease-2.docx.pdf"] {
             try check(family(name) == "studio lease", "family of \(name)")
         }
-        try check(family("lease 2026.pdf") == "lease 2026" && family("invoice-1041.pdf") != family("invoice-1042.pdf") && family("Q3.pdf") != family("Q4.pdf"), "numbers that belong to the name")
+        try check(family("lease 2026.pdf") == "lease 2026" && family("invoice-1041.pdf") != family("invoice-1042.pdf") && family("Q3.pdf") != family("Q4.pdf") && family("Payslip 2026-10.pdf") != family("Payslip 2026-11.pdf") && family("lease 2026 (1).pdf") == "lease 2026", "numbers that belong to the name")
         try check(family("New York.pdf") == "new york" && family("Old Mill.pdf") == "old mill", "words that belong to the name")
         try check(DocumentName("lease v1.2.pdf").version == [1, 2] && DocumentName("Rev 3 lease.pdf").version == [3] && DocumentName("lease (2).pdf").version == nil, "version numbers")
-        try check(DocumentName("lease final.pdf").marks == [.final] && DocumentName("lease final draft.pdf").marks == [.draft] && DocumentName("lease_SIGNED.pdf").marks == [.signed], "marks")
+        try check(DocumentName("lease final.pdf").marks == [.final] && DocumentName("lease final draft.pdf").marks == [.draft] && DocumentName("lease_SIGNED.pdf").marks == [.signed]
+            && DocumentName("lease not final.pdf").marks == [.draft] && DocumentName("lease to be signed.pdf").marks == [.draft] && family("lease to be signed.pdf") == "lease", "marks")
         try check(family("final.pdf").isEmpty && DocumentName("final.pdf").pattern == nil, "nothing but marks")
 
         // What counts as the same contents.
@@ -48,6 +49,8 @@ import PDFKit
         guard let a = DocumentText(terms), let b = DocumentText(edited), let c = DocumentText(unrelated) else { throw Failed(label: "texts") }
         try check(a.shared(with: a) == 1 && a.shared(with: b) > 0.8 && a.shared(with: c) < 0.05, "shared wording")
         try check(DocumentText("Too few words") == nil, "too little to compare")
+        let chinese = "出租人与承租人就旧磨坊一楼工作室订立本合同租金每月九百镑于每月首个工作日支付"
+        try check(DocumentText(chinese).flatMap { a in DocumentText(chinese + "押金由代理人保管").map { a.shared(with: $0) } } ?? 0 > 0.5, "text without spaces")
 
         // Sizes are known before anything is decoded.
         for count in [1, 2, 3, 56, 57, 58, 4000] {
@@ -72,6 +75,26 @@ import PDFKit
         try check(picks([("a v3.pdf", 3), ("a v2.pdf", 4)]) == nil, "a lower number that is newer")
         try check(picks([("a.pdf", 3), ("a draft.pdf", 4)]) == nil, "the newest is a draft")
         try check(picks([("a.pdf", 3), ("a copy.pdf", 4)]) == 1 && picks([("a.pdf", nil), ("a copy.pdf", nil)]) == nil && picks([("a.pdf", 3), ("a copy.pdf", 3)]) == nil, "dates alone")
+        try check(picks([("a signed.pdf", 3), ("a signed (1).pdf", 3)]) == nil && picks([("a signed.pdf", nil), ("a signed (1).pdf", nil)]) == nil && picks([("a signed.pdf", 3), ("a signed (1).pdf", 4)]) == 1, "two that are signed")
+        // A signed scan has no words to compare, and is often the one that counts.
+        func version(_ name: String, _ date: Double) -> DocumentHistory.Version { .init(copies: [.init(path: "/Users/a/" + name, created: nil, modified: Date(timeIntervalSince1970: 1_700_000_000 + date * 86400))]) }
+        func beside(_ sure: [(String, Double)], _ other: (String, Double)) -> DocumentHistory.Verdict {
+            var history = DocumentHistory(versions: sure.map(version), asked: 0)
+            history.maybe = [.init(version: version(other.0, other.1), shared: nil)]
+            history.settle()
+            return history.verdict
+        }
+        func unclear(_ verdict: DocumentHistory.Verdict, _ word: String) -> Bool { if case .unclear(let signs) = verdict { signs.contains { $0.contains(word) } } else { false } }
+        try check(unclear(beside([("a v1.pdf", 1), ("a v2.pdf", 2)], ("a signed.pdf", 1)), "a signed.pdf says signed"), "a signed scan is not passed over")
+        try check(unclear(beside([("a v1.pdf", 1), ("a v2.pdf", 2)], ("a.pdf", 3)), "a.pdf is newer"), "nor a newer one")
+        try check(unclear(beside([("a.pdf", 1)], ("a signed.pdf", 2)), "may be a version"), "nor beside a single version")
+        if case .likely(1, _) = beside([("a v1.pdf", 1), ("a v2.pdf", 2)], ("a.pdf", 1)) { checks += 1 } else { throw Failed(label: "an older one does not matter") }
+        func carried(_ date: Double) -> DocumentHistory.Sending {
+            .init(letter: Letter(id: 1, messageID: "", sent: Date(timeIntervalSince1970: 1_700_000_000 + date * 86400), from: "a", to: "b", subject: "", body: "", account: "", mailbox: "", attachments: []), name: "a v1.pdf", index: 0)
+        }
+        var older = version("a v1.pdf", 1)
+        older.sendings = [carried(5)]
+        try check(unclear(DocumentHistory(versions: [older, version("a v2.pdf", 2)], asked: 0).verdict, "sent after that"), "an older version sent later")
 
         // Where macOS says a file came from.
         func origin(_ values: [String]) throws -> DocumentHistory.Origin? { DocumentTracer.origin(try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)) }
@@ -99,7 +122,15 @@ import PDFKit
         try save(third, "Docs/Studio Lease signed.pdf", 9)
         try save(try pdf(unrelated), "Inbox/studio lease.pdf", 4)
         try save(Data([0, 1, 2]), "Docs/studio lease.pages", 4)
-        try save(Data(unrelated.utf8), "Docs/garden.txt", 4)
+        let lines = unrelated.replacingOccurrences(of: ". ", with: ".\n")
+        try save(Data(lines.utf8), "Docs/garden.txt", 4)
+        // Names with the version in the middle, and in other letters. Links are not copies.
+        let order = "We order forty chairs and ten tables for the hall, to be delivered to the back door before the first of May at the price agreed."
+        for name in ["Order_%_Acme.txt", "Договор % аренды.txt", "Café % menu.txt"] {
+            try save(Data((name + order).utf8), "Docs/" + name.replacingOccurrences(of: "%", with: "v1"), 4)
+            try save(Data((name + order + " Cushions are included.").utf8), "Docs/" + name.replacingOccurrences(of: "%", with: "v2"), 5)
+        }
+        try FileManager.default.createSymbolicLink(at: home.appendingPathComponent("link.txt"), withDestinationURL: home.appendingPathComponent("Docs/garden.txt"))
 
         func message(_ id: String, _ from: String, _ to: String, _ date: String, _ subject: String, _ files: [(String, Data)], thread: String? = nil) -> String {
             "From a@example.test Tue Sep 15 11:00:00 2026\nFrom: \(from)\nTo: \(to)\nMessage-ID: <\(id)>\n" + (thread.map { "References: <\($0)>\n" } ?? "")
@@ -109,7 +140,7 @@ import PDFKit
         }
         var mail = MailImport()
         try mail.parse([
-            message("1@x", "Alex Chen <alex@example.test>", "Dana <dana@example.test>", "Sun, 30 Aug 2026 10:00:00 +0000", "The lease", [("studio-lease.docx", first), ("garden.txt", Data(unrelated.utf8))]),
+            message("1@x", "Alex Chen <alex@example.test>", "Dana <dana@example.test>", "Sun, 30 Aug 2026 10:00:00 +0000", "The lease", [("studio-lease.docx", first), ("garden.txt", Data(lines.replacingOccurrences(of: "\n", with: "\r\n").utf8))]),
             message("2@x", "Dana <dana@example.test>", "\"Ray, Sam\" <sam@example.test>, lee@example.test", "Sun, 20 Sep 2026 10:00:00 +0000", "For you to keep", [("scan0001.pdf", third)]),
             message("3@x", "Alex Chen <alex@example.test>", "Dana <dana@example.test>", "Tue, 01 Sep 2026 10:00:00 +0000", "Re: The lease", [("terms as discussed.docx", try office(edited + " One more line."))], thread: "1@x"),
             message("4@x", "Nobody <n@example.test>", "Dana <dana@example.test>", "Tue, 01 Sep 2026 10:00:00 +0000", "Water", [("other.bin", Data(repeating: 0, count: first.count))]),
@@ -161,9 +192,12 @@ import PDFKit
         let scan = mail.chunks[0].entries.indices.first { mail.chunks[0].attachments[$0] == ["scan0001.pdf"] }!
         try whole(try await tracer().trace(.attachment(Letter.id(chunk: mail.chunks[0].id, entry: scan), 0)), "the attachment")
         let sent = try await tracer(files: false).trace(.attachment(Letter.id(chunk: mail.chunks[0].id, entry: 0), 0))
-        try check(sent.versions.count == 1 && sent.versions[0].copies.isEmpty && sent.verdict == .same, "mail alone")
+        try check(sent.versions.count == 1 && sent.versions[0].copies.isEmpty && sent.maybe.count == 1 && unclear(sent.verdict, "may be a version"), "mail alone")
         let garden = try await tracer().trace(.file(home.path + "/Docs/garden.txt"))
         try check(garden.versions.count == 1 && garden.versions[0].sendings.count == 1, "plain text, whatever its line endings")
+        let linked = try await tracer().trace(.file(home.path + "/link.txt"))
+        try check(linked.versions.count == 1 && linked.versions[0].copies.map(\.name) == ["garden.txt"], "a link leads to its file")
+        try await middle(tracer(), home, check)
         let kept = try await tracer(mail: false).trace(.file(home.path + "/Inbox/studio-lease.docx"))
         try check(kept.versions.count == 3 && kept.versions.allSatisfy { $0.sendings.isEmpty }, "files alone")
 
@@ -177,8 +211,12 @@ import PDFKit
             if bad.hasSuffix("empty.txt") { try save(Data(), bad, 1) }
             do { _ = try await tracer().trace(.file(home.path + "/" + bad)); throw Failed(label: bad) } catch is DocumentFailure { checks += 1 }
         }
-        let left = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("mac-search-") }
+        let left = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("mac-search-history-") }
         try check(left.isEmpty, "attachments do not stay on disk")
+        let stray = FileManager.default.temporaryDirectory.appendingPathComponent("mac-search-history-test")
+        try FileManager.default.createDirectory(at: stray, withIntermediateDirectories: true)
+        DocumentTracer.sweep()
+        try check(!FileManager.default.fileExists(atPath: stray.path), "what was left behind is removed")
 
         // The search box shows it, and goes back.
         let model = SearchModel(files: FileModel(names: Lookup { _, _ in FileReply() }, inside: Lookup { _, _ in FileReply() }))
@@ -198,6 +236,13 @@ import PDFKit
         Swift.print("Passed \(checks) history checks")
     }
 
+    @MainActor static func middle(_ tracer: DocumentTracer, _ home: URL, _ check: @MainActor (Bool, String) throws -> Void) async throws {
+        for name in ["Order_v1_Acme.txt", "Договор v1 аренды.txt", "Café v1 menu.txt"] {
+            let history = try await tracer.trace(.file(home.path + "/Docs/" + name))
+            try check(history.versions.count == 2 && history.verdict != .same && history.maybe.isEmpty, "both versions of \(name)")
+        }
+    }
+
     /// The questions as the real engine understands them.
     @MainActor static func live(_ engine: URL, _ home: URL, _ helper: URL, _ check: @MainActor (Bool, String) throws -> Void) async throws {
         setenv("HOME", home.path, 1)
@@ -213,6 +258,7 @@ import PDFKit
             let history = try await tracer.trace(.file(home.path + "/Inbox/studio-lease.docx"))
             try check(history.versions.map { Set($0.names) } == [["studio-lease.docx", "terms from alex.docx"], ["studio-lease v2.docx"], ["Studio Lease signed.pdf"]], "versions by the real engine")
             try check(history.gaps.isEmpty, "no failures in the real engine")
+            try await middle(tracer, home, check)
         } catch {
             try? await client.stop()
             throw error
