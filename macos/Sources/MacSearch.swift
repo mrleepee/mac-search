@@ -4,12 +4,11 @@ import UniformTypeIdentifiers
 
 @main
 struct MacSearchApp: App {
-    @StateObject private var files = FileModel()
-    @StateObject private var mail = MailModel()
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
     var body: some Scene {
         MenuBarExtra("Mac Search", systemImage: "magnifyingglass.circle.fill") {
-            Root(files: files, mail: mail)
+            Root(files: delegate.files, mail: delegate.mail)
         }.menuBarExtraStyle(.window)
     }
 }

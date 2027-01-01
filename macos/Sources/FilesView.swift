@@ -1,7 +1,41 @@
 import AppKit
 import SwiftUI
 
-/// The menu-bar window: file search and mail search, one at a time.
+/// Shows the search window when the app is opened, or opened again. A full menu bar can hide
+/// the icon, behind a notch for example, so the icon must not be the only way in.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let files = FileModel()
+    let mail = MailModel()
+    private var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) { show() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        show()
+        return false
+    }
+
+    private func show() {
+        if window == nil {
+            let made = NSWindow(contentViewController: NSHostingController(rootView: Root(files: files, mail: mail)))
+            made.title = "Mac Search"
+            made.styleMask = [.titled, .closable, .miniaturizable]
+            made.isReleasedWhenClosed = false
+            made.delegate = self
+            made.center()
+            window = made
+        }
+        // In the Dock and the app switcher while the window is open.
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) { NSApp.setActivationPolicy(.accessory) }
+}
+
+/// The search window: file search and mail search, one at a time.
 struct Root: View {
     @ObservedObject var files: FileModel
     @ObservedObject var mail: MailModel
