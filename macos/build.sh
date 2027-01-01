@@ -19,12 +19,15 @@ swift_command macos/Sources/{FileSearch,PageReader,Documents}.swift macos/Tests/
 swift_command macos/Sources/{FileSearch,Combined}.swift macos/Tests/CombinedTests.swift -o "$output/CombinedTests"
 "$output/CombinedTests"
 cargo build --release --locked
-swift_command macos/Sources/{FileSearch,Combined,Models,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
+swift_command macos/Sources/{FileSearch,PageReader,Documents,Combined,Models,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
 plutil -lint macos/Info.plist
 cp macos/Info.plist "$app/Contents/Info.plist"
 # Replace, never overwrite: the indexer may be running from the old copy.
 rm -f "$app/Contents/MacOS/fsearch"
 cp target/release/fsearch "$app/Contents/MacOS/fsearch"
+rm -f "$app/Contents/MacOS/DocumentReader"
+cp "$output/DocumentReader" "$app/Contents/MacOS/DocumentReader"
+codesign --force --sign - "$app/Contents/MacOS/DocumentReader"
 codesign --force --sign - "$app/Contents/MacOS/fsearch"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

@@ -7,6 +7,9 @@ struct SearchView: View {
     @ObservedObject private var mail: MailModel
     @FocusState private var focused: Bool
     @State private var help = false
+    @State private var forgetting = false
+    /// The offer to read PDFs and scans was turned down. The Documents menu still has it.
+    @AppStorage("documentsDeclined") private var declined = false
 
     init(model: SearchModel) {
         self.model = model
@@ -25,6 +28,10 @@ struct SearchView: View {
             Divider()
             if usesFiles, files.started, !files.fullDiskAccess {
                 access
+                Divider()
+            }
+            if usesFiles, model.scope != .names, files.started, !files.reading.on, !declined {
+                offer
                 Divider()
             }
             if let problem = model.problem, !model.rows.isEmpty {
@@ -88,7 +95,10 @@ struct SearchView: View {
 
     private var sources: some View {
         HStack(spacing: 14) {
-            if usesFiles { fileSource }
+            if usesFiles {
+                fileSource
+                if files.started { documentSource }
+            }
             if usesMail { mailSource }
             Spacer(minLength: 0)
             if model.scope == .mail, mail.batch != nil {
@@ -113,6 +123,47 @@ struct SearchView: View {
         } else {
             Label("Files on this Mac", systemImage: "folder").foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder private var documentSource: some View {
+        let reading = files.reading
+        if reading.unread > 0 || reading.scanning {
+            ProgressView().controlSize(.mini)
+            Text(reading.unread > 0 ? "Reading PDFs · \(reading.unread) left" : "Reading scans · \(reading.scans) left").monospacedDigit()
+        }
+        Menu("Documents") {
+            if reading.on {
+                if let error = reading.error { Text(error) }
+                Text("\(reading.read) PDFs and scans read")
+                if reading.scans > 0, !reading.scanning { Text("\(reading.scans) scans wait until this Mac is plugged in and idle") }
+                if reading.locked > 0 { Text("\(reading.locked) need a password") }
+                if reading.failed > 0 { Text("\(reading.failed) could not be read in full") }
+                if reading.denied > 0 { Text("\(reading.denied) could not be opened") }
+                if reading.away > 0 { Text("\(reading.away) are only in iCloud") }
+                Divider()
+                Button("Read waiting scans now") { files.readScansNow() }.disabled(reading.scans == 0 || reading.scanning)
+                Button("Stop and delete their text…") { forgetting = true }
+            } else {
+                Button("Read PDFs and scans") { files.readDocuments() }
+            }
+        }.fixedSize().confirmationDialog("Stop reading PDFs and scans?", isPresented: $forgetting) {
+            Button("Delete their text", role: .destructive) {
+                declined = true
+                files.forgetDocuments()
+            }
+        } message: {
+            Text("The documents themselves stay. Reading them again later can take hours.")
+        }
+    }
+
+    private var offer: some View {
+        HStack {
+            Label("Search inside PDFs and scans too? They are read on this Mac, and a copy of their text is kept here.", systemImage: "doc.text.viewfinder")
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button("Not now") { declined = true }
+            Button("Read them") { files.readDocuments() }
+        }.font(.callout).controlSize(.small).padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     @ViewBuilder private var mailSource: some View {
@@ -173,6 +224,8 @@ struct SearchView: View {
             ContentUnavailableView("No matches yet", systemImage: "magnifyingglass", description: Text("Still looking. Matches appear here when they are found."))
         } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial {
             ContentUnavailableView("No matches in the files read", systemImage: "doc", description: Text("Not every file could be read in time. Add in: and a folder to search fewer files."))
+        } else if usesFiles, model.scope != .names, files.reading.unread + files.reading.scans > 0 {
+            ContentUnavailableView("No matches yet", systemImage: "doc.text.viewfinder", description: Text("Some PDFs and scans are still to be read. The Documents menu says how many."))
         } else {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try fewer words or remove a filter."))
         }
@@ -242,12 +295,23 @@ struct SearchView: View {
         }
     }
 
+    /// Where a match is in a document. A picture has only the one page.
+    private func place(_ line: FileHit.Line, _ hit: FileHit) -> String? {
+        guard let page = line.page, ["pdf", "tif", "tiff"].contains(hit.url.pathExtension.lowercased()) else { return nil }
+        return "Page \(page)"
+    }
+
     private func line(_ hit: FileHit) -> some View {
         HStack(spacing: 8) {
             Image(nsImage: NSWorkspace.shared.icon(forFile: hit.path)).resizable().frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {
                 marked(hit.name).fontWeight(.medium)
-                if let line = hit.lines.first { marked(line.text.trimmingCharacters(in: .whitespaces)).font(.callout) }
+                if let line = hit.lines.first { 
+                    HStack(spacing: 5) {
+                        if let page = place(line, hit) { Text(page).foregroundStyle(.secondary).layoutPriority(1) }
+                        marked(line.text.trimmingCharacters(in: .whitespaces))
+                    }.font(.callout)
+                }
                 Text(hit.folder).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
             }.lineLimit(1)
         }.padding(.vertical, 3)
@@ -326,9 +390,10 @@ struct SearchView: View {
                 Divider()
                 ForEach(hit.lines, id: \.number) { line in
                     HStack(alignment: .firstTextBaseline) {
-                        Text("\(line.number)").foregroundStyle(.secondary)
+                        if let page = place(line, hit) { Text(page).foregroundStyle(.secondary).fixedSize() }
+                        else if line.page == nil { Text("\(line.number)").foregroundStyle(.secondary) }
                         marked(line.text)
-                    }.font(.system(.callout, design: .monospaced))
+                    }.font(line.page == nil ? .system(.callout, design: .monospaced) : .callout)
                 }
             }
         }
@@ -387,7 +452,7 @@ struct SearchView: View {
         func counted(_ count: Int, _ one: String, more: Bool) -> String { "\(count)\(more ? "+" : "") \(one)\(count == 1 && !more ? "" : "s")" }
         var parts: [String] = []
         let found = model.rows.count { if case .file = $0.item { true } else { false } }
-        let more = [files.names.reply, files.inside.reply].contains { $0.hits.count == FileRequest.limit || ($0.partial && !$0.hits.isEmpty) }
+        let more = [files.names.reply, files.inside.reply, files.documents.reply].contains { $0.hits.count == FileRequest.limit || ($0.partial && !$0.hits.isEmpty) }
         if found > 0 { parts.append(counted(found, "file", more: more)) }
         if mail.results.messages > 0 {
             parts.append(mail.grouped || model.scope == .all ? counted(mail.results.threads, "conversation", more: false) : counted(mail.results.messages, "message", more: false))
