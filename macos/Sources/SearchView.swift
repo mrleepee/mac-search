@@ -77,7 +77,7 @@ struct SearchView: View {
             Text("Find anything").font(.headline)
             Text("Type a few words, or quote a phrase. Names forgive small typos. Filters narrow it down.")
             Text("Files").font(.subheadline.bold())
-            Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb").font(.system(.body, design: .monospaced))
+            Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb\n'exact ^starts ends$ !without").font(.system(.body, design: .monospaced))
             Text("Mail").font(.subheadline.bold())
             Text("from:alex subject:\"lease renewal\"\nafter:2026-09-01 before:2026-10-01\nhas:attachment attachment:pdf").font(.system(.body, design: .monospaced))
             Text("A file filter leaves mail out, and a mail filter leaves files out. Return opens the selected result.").foregroundStyle(.secondary)
@@ -171,6 +171,8 @@ struct SearchView: View {
             welcome
         } else if !model.searched {
             ContentUnavailableView("Start typing", systemImage: "magnifyingglass", description: Text(hint))
+        } else if let progress = files.names.progress ?? files.inside.progress {
+            ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
         } else if !model.finished {
             ContentUnavailableView("No matches yet", systemImage: "magnifyingglass", description: Text("Still looking. Matches appear here when they are found."))
         } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial {

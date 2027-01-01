@@ -17,7 +17,8 @@ final class Lookup {
     /// Called when any of these change.
     var updated: () -> Void = {}
 
-    private let client: FileClient
+    typealias Ask = @Sendable (FileRequest, _ budget: Int?) async throws -> FileReply
+    private let source: Ask
     /// A pause in the typing worth waiting for before asking.
     private let pause: Duration?
     private var request: FileRequest?
@@ -25,8 +26,8 @@ final class Lookup {
     private var worker: Task<Void, Never>?
     private enum Outcome { case done, indexing, unfinished(unread: Bool) }
 
-    init(_ client: FileClient, pause: Duration? = nil) {
-        self.client = client
+    init(pause: Duration? = nil, _ source: @escaping Ask) {
+        self.source = source
         self.pause = pause
     }
 
@@ -87,8 +88,7 @@ final class Lookup {
 
     private func answer(_ request: FileRequest, _ current: Int, budget: Int?) async -> Outcome {
         do {
-            let data = try await client.send(request.encoded(budget: budget))
-            let found = try await Task.detached(priority: .userInitiated) { try FileRequest.reply(data) }.value
+            let found = try await source(request, budget)
             let unfinished = found.hits.isEmpty && (found.partial || found.unread > 0)
             if current == generation { show(found, looking: unfinished) }
             return unfinished ? .unfinished(unread: found.unread > 0) : .done
@@ -123,12 +123,22 @@ final class FileModel: ObservableObject {
     let inside: Lookup
     private let client: FileClient
 
+    /// For checks: lookups that need no engine.
+    init(names: Lookup, inside: Lookup) {
+        client = FileClient(executable: URL(fileURLWithPath: "/nonexistent"))
+        self.names = names
+        self.inside = inside
+        started = true
+    }
+
     init() {
         let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/fsearch")
-        client = FileClient(executable: engine)
-        names = Lookup(client)
+        let client = FileClient(executable: engine)
+        self.client = client
+        names = Lookup { try await client.answer($0, budget: $1) }
         // A connection of its own: names must not wait for files being read.
-        inside = Lookup(FileClient(executable: engine), pause: .milliseconds(120))
+        let reader = FileClient(executable: engine)
+        inside = Lookup(pause: .milliseconds(120)) { try await reader.answer($0, budget: $1) }
         // Indexing the whole disk waits for a click, unless this Mac already has an index.
         let index = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/FSearch/index.bin")
@@ -172,8 +182,8 @@ final class FileModel: ObservableObject {
 final class MailModel: ObservableObject {
     /// What to look for. nil leaves mail out.
     private(set) var query: String?
-    @Published var newest = false { didSet { limit = Self.page; search() } }
-    @Published var grouped = true { didSet { limit = Self.page; search() } }
+    @Published var newest = false { didSet { limit = Self.page; settled = false; search() } }
+    @Published var grouped = true { didSet { limit = Self.page; settled = false; search() } }
     @Published var batch: MailImport?
     @Published var results = MailResults()
     @Published var terms: [String] = []
@@ -210,6 +220,7 @@ final class MailModel: ObservableObject {
         guard text != query || alone != self.alone else { return }
         query = text
         self.alone = alone
+        settled = false
         limit = Self.page
         search()
     }
@@ -276,7 +287,6 @@ final class MailModel: ObservableObject {
             settled = true
             return updated()
         }
-        settled = false
         let known = Dictionary(results.groups.flatMap(\.letters).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         worker = Task { [newest = newest && alone, grouped = grouped || !alone, limit] in
             do {
@@ -290,6 +300,9 @@ final class MailModel: ObservableObject {
                 updated()
             } catch {
                 guard !Task.isCancelled else { return }
+                // Messages for an earlier query must not pass for the answer to this one.
+                results = MailResults()
+                terms = []
                 self.error = error.localizedDescription
                 settled = true
                 updated()
@@ -322,16 +335,22 @@ final class SearchModel: ObservableObject {
     /// What went wrong with an action on a result. The results stay.
     @Published private(set) var notice: String?
     private(set) var plan = SearchPlan("", scope: .all)
-    let files = FileModel()
+    let files: FileModel
     let mail = MailModel()
+    /// Opens a file. False when it cannot.
+    var opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
     /// The selection stays where it is as more results come in.
     private var pinned = false
+    /// A result was picked by hand. Those listed stay in place, and later ones join below.
+    private var touched = false
     /// When Return was pressed before the results were ready.
     private var opensFirst: Date?
     private var relays: [AnyCancellable] = []
 
-    init() {
+    init(files: FileModel? = nil) {
+        self.files = files ?? FileModel()
+        let files = self.files
         files.names.updated = { [weak self] in self?.refresh() }
         files.inside.updated = { [weak self] in self?.refresh() }
         mail.updated = { [weak self] in self?.refresh() }
@@ -341,9 +360,12 @@ final class SearchModel: ObservableObject {
 
     var row: Row? { rows.first { $0.id == selected } }
     var searched: Bool { plan.names != nil || plan.inside != nil || plan.mail != nil }
-    /// Names and mail answer at once. Reading files may take longer.
-    private var quick: Bool { (files.names.settled || files.names.progress != nil) && mail.settled }
-    var finished: Bool { quick && files.inside.settled && !files.names.looking && !files.inside.looking && !mail.loading }
+    /// The results answer what was typed. Text inside files may still join them, unless it is all that was asked.
+    private var quick: Bool {
+        (files.names.settled || files.names.progress != nil) && mail.settled
+            && (files.inside.settled || plan.names != nil || plan.mail != nil)
+    }
+    var finished: Bool { quick && files.names.settled && files.inside.settled && !files.names.looking && !files.inside.looking && !mail.loading }
     /// What stopped a source from answering.
     var problem: String? {
         searched ? files.names.error ?? files.inside.error ?? mail.error : plan.note ?? files.error ?? mail.error
@@ -352,6 +374,7 @@ final class SearchModel: ObservableObject {
     private func ask(again: Bool = false) {
         plan = SearchPlan(query, scope: scope)
         pinned = false
+        touched = false
         opensFirst = nil
         notice = nil
         // Each of these may answer at once, with the others still to be asked.
@@ -365,12 +388,18 @@ final class SearchModel: ObservableObject {
 
     private func refresh() {
         guard !asking else { return }
-        let found = Ranking.rows(names: files.names.reply.hits, inside: files.inside.reply.hits, mail: mail.results.groups,
+        var found = Ranking.rows(names: files.names.reply.hits, inside: files.inside.reply.hits, mail: mail.results.groups,
                                  terms: plan.terms, merged: scope == .all)
+        // Mail on its own has an order that the reader chose.
+        if touched, scope != .mail {
+            let now = Dictionary(uniqueKeysWithValues: found.map { ($0.id, $0) }), listed = Set(rows.map(\.id))
+            found = rows.compactMap { now[$0.id] } + found.filter { !listed.contains($0.id) }
+        }
         if found.first?.id != rows.first?.id { edition += 1 }
         rows = found
         if !pinned || !rows.contains(where: { $0.id == selected }) { selected = rows.first?.id }
-        if quick, !rows.isEmpty { pinned = true }
+        // The best result may be the text inside a file, so the top stays selected until that is in.
+        if quick, files.inside.settled, !rows.isEmpty { pinned = true }
         // After a longer wait, a file opening would be a surprise.
         if let asked = opensFirst, quick, let row {
             opensFirst = nil
@@ -396,6 +425,7 @@ final class SearchModel: ObservableObject {
         guard let id, id != selected else { return }
         selected = id
         pinned = true
+        touched = true
         opensFirst = nil
     }
 
@@ -413,7 +443,7 @@ final class SearchModel: ObservableObject {
     func open(_ row: Row) {
         switch row.item {
         case .file(let hit):
-            if !NSWorkspace.shared.open(hit.url) { notice = "Could not open \(hit.name). It may have been moved or deleted." }
+            if !opener(hit.url) { notice = "Could not open \(hit.name). It may have been moved or deleted." }
         case .mail(let group):
             guard let letter = group.letters.first else { return }
             if mail.demo { notice = "Sample mail is not in Apple Mail." }

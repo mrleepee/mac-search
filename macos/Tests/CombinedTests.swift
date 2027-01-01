@@ -30,8 +30,10 @@ import Foundation
         check(plan("after:2026-09-01 ").mail == "after:2026-09-01 ", "a finished filter stays finished")
         check(plan(#""break clause""#).terms == ["break clause"] && plan(#""break clause""#).inside?.pattern == "break clause", "phrase")
         check(plan("from:alex", .names).names?.query == "from:alex" && plan("x", .contents).inside != nil, "one source takes the text as typed")
+        check(plan("re: lease").mail == #""re:" lease"# && plan("re: lease").names?.query == "lease" && plan("re:^a").mail == nil, "a reply, or a pattern")
+        check(plan("'report ^a b$ !draft").terms == ["report", "a", "b"], "signs are not words")
         for text in ["http://x", "a: b", #"foo:"b c"#, "::", "\"", "\"\"", "!from:x", #"x"y:z"#] {
-            if let mail = plan(text).mail, text != "!from:x" {
+            if let mail = plan(text).mail {
                 do { _ = try MailSearch(mail, typing: true) } catch { fatalError("mail cannot read \(mail)") }
             }
             checks += 1
@@ -74,7 +76,13 @@ import Foundation
         let once = Ranking.rows(names: [twin], inside: [file("/Users/a/lease.txt", lines: ["lease"])], mail: [], terms: ["lease"], now: now)
         check(once.count == 1 && once[0].kind == .name, "found twice, listed once")
         if case .file(let hit) = once[0].item { check(hit.lines.count == 1, "and keeps its lines") }
-        check(order([file("/Users/a/Library/Caches/lease.txt", days: 1), file("/Users/a/Docs/lease.txt")], [], [], "lease").count == 2, "caches stay")
+        check(order([file("/Users/a/Library/Caches/lease.txt", days: 1), file("/Users/a/Docs/lease.txt")], [], [], "lease") == ["lease.txt", "lease.txt"]
+            && Ranking.rows(names: [file("/Users/a/Library/Caches/lease.txt", days: 1), file("/Users/a/Docs/lease.txt")], inside: [], mail: [], terms: ["lease"], now: now)[0].id == "file:/Users/a/Docs/lease.txt", "caches come later")
+        check(order([file("/Users/a/invoice.pdf", days: 900), file("/Users/a/in voce.txt", days: 0)], [], [], "invoce")[0] == "invoice.pdf", "typos keep the engine's order")
+        check(order([file("/Users/a/Ace memo invoice.txt", days: 0), file("/Users/a/Acme/invoice.pdf", days: 900)], [], [], "acme", "invoice")[0] == "invoice.pdf", "words from the folder")
+        let four = (0..<4).map { file("/Users/a/Docs/lease \($0).pdf", days: 1) } + (4..<40).map { file("/Users/a/Docs/leases \($0).pdf", days: 1) }
+        let firsts = order(four, [file("/Users/a/terms.txt", days: 2000, lines: ["the leases"])], try await mail("lease"), "lease").prefix(5)
+        check(firsts.contains("terms.txt") && firsts.contains("Re: Studio lease renewal"), "room for both")
         check(Ranking.isMachinery("/Users/a/Library/Caches/x") && Ranking.isMachinery("/Users/a/p/node_modules/x") && Ranking.isMachinery("/usr/lib/x"), "machinery")
         check(!Ranking.isMachinery("/Applications/Safari.app") && !Ranking.isMachinery("/Users/a/Library/Mobile Documents/com~apple~CloudDocs/x.pdf"), "apps and iCloud")
         check(order([file("/Users/a/lease.txt", days: 900), file("/Users/a/b/lease.txt", days: 1)], [], [], "lease").count == 2

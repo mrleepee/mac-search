@@ -14,7 +14,7 @@ The search window opens with the app. Closing it leaves the app in the menu bar:
 
 Type `lease` and one list shows files with that name, files with that text inside, and mail about it, best first. Results update as you type. Text inside files joins in from three letters on, a moment after the rest. Messages of one conversation share a line.
 
-- **Order.** Whole words come before parts of words. A name or subject counts for more than text inside. Recent results move up a little, and files in caches, packages and system folders move down. The best result of each kind stays within the first five, unless it is a weak match.
+- **Order.** Whole words come before parts of words. A name or subject counts for more than text inside. Recent results move up a little, and files in caches, packages and system folders move down. The best result of each kind stays within the first five, unless it is only a loose match on a name. Once you pick a result, the list keeps its order and later results join below.
 - **Filters.** A file filter such as `ext:pdf` leaves mail out. A mail filter such as `from:alex` leaves files out. With both, nothing can match, and the app says so.
 - **Look in.** **All** is the start. **Names**, **Contents** and **Mail** search one place only. **Mail** with nothing typed lists every message, and adds **Threads** and the sort order.
 - **Keys.** The arrow keys pick a result and Return opens it: a file in its app, a message in Apple Mail. Right-click a file for **Show in Finder** and **Copy path**, or drag it out.

@@ -20,10 +20,13 @@ struct SearchPlan: Sendable, Equatable {
 
     init(_ text: String, scope: Scope) {
         let words = FileRequest.words(text)
-        func mailFilter(_ word: String) -> Bool { MailSearch.names.contains(FileRequest.key(word).lowercased()) }
-        func fileFilter(_ word: String) -> Bool { FileRequest.picks(word) || FileRequest.reads(word) }
+        // Mail has no way to leave something out, so `!from:x` is not one of its filters.
+        func mailFilter(_ word: String) -> Bool { !word.hasPrefix("!") && MailSearch.names.contains(FileRequest.key(word).lowercased()) }
+        // `re:` begins a pattern for file names, and on its own many a subject.
+        func reply(_ word: String) -> Bool { scope == .all && word == "re:" }
+        func fileFilter(_ word: String) -> Bool { !reply(word) && (FileRequest.picks(word) || FileRequest.reads(word)) }
         terms = words.filter { !fileFilter($0) && !(scope == .all && mailFilter($0)) }
-            .map { $0.replacingOccurrences(of: "\"", with: "") }.filter { !$0.isEmpty }
+            .compactMap(Self.plain)
         switch scope {
         case .names: names = FileRequest(text, contents: false)
         case .contents: inside = FileRequest(text, contents: true)
@@ -37,6 +40,7 @@ struct SearchPlan: Sendable, Equatable {
                 return
             }
             if letters == nil {
+                let text = words.contains(where: reply) ? words.filter { !reply($0) }.joined(separator: " ") : text
                 names = FileRequest(text, contents: false)
                 // With `grep:` typed out, the first request reads files already.
                 if !words.contains(where: FileRequest.reads), let request = FileRequest(text, contents: true) {
@@ -55,6 +59,17 @@ struct SearchPlan: Sendable, Equatable {
                 mail = asked.joined(separator: " ") + (text.hasSuffix(" ") && !asked.isEmpty ? " " : "")
             }
         }
+    }
+}
+
+extension SearchPlan {
+    /// A word without the signs that steer name search: `'exact`, `^start`, `end$`. nil for `!without`.
+    private static func plain(_ word: String) -> String? {
+        if word.hasPrefix("!"), word.count > 1 { return nil }
+        var word = word.replacingOccurrences(of: "\"", with: "")
+        if word.count > 1, let first = word.first, "'^".contains(first) { word.removeFirst() }
+        if word.count > 1, word.hasSuffix("$") { word.removeLast() }
+        return word.isEmpty ? nil : word
     }
 }
 
@@ -96,7 +111,7 @@ enum Ranking {
         var rows: [Row] = []
         for (index, file) in files(names, inside).enumerated() {
             rows.append(Row(item: .file(file.hit), kind: file.kind,
-                            score: score(file.hit, words) + recency(file.hit.modified, now) - order(index)))
+                            score: score(file.hit, words, at: index, now)))
         }
         for (index, group) in mail.enumerated() {
             guard let best = group.letters.first else { continue }
@@ -104,12 +119,9 @@ enum Ranking {
         }
         rows.sort { $0.score != $1.score ? $0.score > $1.score : $0.id < $1.id }
         // A word in a hundred file names would otherwise hide the one message about it.
-        var late = Row.Kind.allCases.compactMap { kind in rows.firstIndex { $0.kind == kind } }
-            .filter { $0 >= near && rows[$0].score >= worthSeeing }.sorted()
-        let moved = late.map { rows[$0] }
-        while let last = late.popLast() { rows.remove(at: last) }
-        rows.insert(contentsOf: moved, at: min(near - moved.count, rows.count))
-        return rows
+        var head = Set(Row.Kind.allCases.compactMap { kind in rows.firstIndex { $0.kind == kind && $0.score >= worthSeeing } })
+        for index in rows.indices where head.count < near { head.insert(index) }
+        return rows.indices.filter(head.contains).map { rows[$0] } + rows.indices.filter { !head.contains($0) }.map { rows[$0] }
     }
 
     /// A file found both by name and by its text is one result.
@@ -131,15 +143,22 @@ enum Ranking {
         return all
     }
 
-    private static func score(_ hit: FileHit, _ words: Words) -> Double {
-        // The engine also allows typos and matches on folders, which count for less.
-        let name = max(10 * words.quality(hit.name), hit.lines.isEmpty ? 2 : 0)
+    private static func score(_ hit: FileHit, _ words: Words, at index: Int, _ now: Date) -> Double {
+        var name = 10 * words.quality(hit.name)
+        if name == 0, words.count > 1 {
+            // Some of the words may name the folders it is in.
+            name = 7 * words.quality(hit.path.split(separator: "/").suffix(4).joined(separator: " "))
+        }
+        if name == 0, hit.lines.isEmpty {
+            // A typo or scattered letters. Only the engine knows how close it is, so its order stands.
+            return 2.9 - min(0.9, Double(index) * 0.01) - (isMachinery(hit.path) ? 4 : 0)
+        }
         let text = hit.lines.isEmpty ? 0 : max(4, 7 * (hit.lines.prefix(3).map { words.quality($0.text) }.max() ?? 0))
-        return max(name, text) + (min(name, text) > 0 ? 1 : 0) - (isMachinery(hit.path) ? 4 : 0)
+        return max(name, text) + (min(name, text) > 0 ? 1 : 0) - (isMachinery(hit.path) ? 4 : 0) + recency(hit.modified, now) - order(index)
     }
 
     private static func score(_ letter: Letter, _ words: Words) -> Double {
-        let heads = [letter.subject, letter.from, letter.to] + letter.attachments.prefix(10)
+        let heads = [letter.subject, letter.from, letter.to.capped(300)] + letter.attachments.prefix(10)
         return max(3, 9 * words.quality(letter.subject), 8 * (heads.dropFirst().map(words.quality).max() ?? 0),
                    7 * words.quality(heads.joined(separator: " ")), 7 * words.quality(letter.snippet))
     }
@@ -167,6 +186,7 @@ enum Ranking {
     struct Words {
         private let terms: [[UInt8]]
         private let phrase: [UInt8]
+        var count: Int { terms.count }
 
         init(_ terms: [String]) {
             self.terms = terms.map(TextBytes.fold).filter { !$0.isEmpty }
@@ -176,16 +196,20 @@ enum Ranking {
         /// 0 when a word is missing, 1 when the text holds the words whole and in order.
         func quality(_ text: String) -> Double {
             let plain = quality(in: TextBytes.fold(text))
+            guard plain < 1 else { return plain }
             // StudioLease2026 is three words.
-            var apart = "", last: Character?
-            for character in text {
-                if let last, (last.isLowercase && character.isUppercase) || (last.isLetter && character.isNumber) || (last.isNumber && character.isLetter) {
-                    apart.append(" ")
+            var apart: [UInt8] = [], last = UInt8(0)
+            func lower(_ byte: UInt8) -> Bool { byte &- 97 < 26 }
+            func upper(_ byte: UInt8) -> Bool { byte &- 65 < 26 }
+            func digit(_ byte: UInt8) -> Bool { byte &- 48 < 10 }
+            for byte in text.utf8 {
+                if (lower(last) && upper(byte)) || ((lower(last) || upper(last)) && digit(byte)) || (digit(last) && (lower(byte) || upper(byte))) {
+                    apart.append(32)
                 }
-                apart.append(character)
-                last = character
+                apart.append(byte)
+                last = byte
             }
-            return apart.utf8.count == text.utf8.count ? plain : max(plain, quality(in: TextBytes.fold(apart)))
+            return apart.count == text.utf8.count ? plain : max(plain, quality(in: TextBytes.fold(String(decoding: apart, as: UTF8.self))))
         }
 
         private func quality(in text: [UInt8]) -> Double {
