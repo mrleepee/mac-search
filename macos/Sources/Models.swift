@@ -399,7 +399,9 @@ final class SearchModel: ObservableObject {
         rows = found
         if !pinned || !rows.contains(where: { $0.id == selected }) { selected = rows.first?.id }
         // The best result may be the text inside a file, so the top stays selected until that is in.
-        if quick, files.inside.settled, !rows.isEmpty { pinned = true }
+        // Files read only in part are read again shortly, and may hold the best result.
+        let again = files.inside.looking && files.inside.reply.unread == 0
+        if quick, files.inside.settled, !again, !rows.isEmpty { pinned = true }
         // After a longer wait, a file opening would be a surprise.
         if let asked = opensFirst, quick, let row {
             opensFirst = nil

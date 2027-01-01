@@ -9,11 +9,11 @@ import Foundation
             try await withCheckedThrowingContinuation { waiting.append((request, $0)) }
         }
         /// Answers the oldest question, once it has been asked. Returns it.
-        func answer(_ result: Result<[FileHit], any Error>) async throws -> FileRequest {
+        func answer(_ result: Result<[FileHit], any Error>, partial: Bool = false) async throws -> FileRequest {
             for _ in 0..<2000 where waiting.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
             guard !waiting.isEmpty else { fatalError("nothing was asked") }
             let (request, reply) = waiting.removeFirst()
-            reply.resume(with: result.map { FileReply(hits: $0) })
+            reply.resume(with: result.map { FileReply(hits: $0, partial: partial) })
             return request
         }
     }
@@ -48,6 +48,13 @@ import Foundation
         check(model.finished && model.rows.count == 2, "finished")
         model.submit()
         check(opened == ["terms.txt"], "Return opens it")
+
+        model.query = "clause"
+        _ = try await names.answer(.success([file("c-l-a-use.txt")]))
+        _ = try await inside.answer(.success([]), partial: true)
+        try await until("files read in part are read again") { model.files.inside.looking && selected() == "c-l-a-use.txt" }
+        _ = try await inside.answer(.success([file("terms.txt", "a clause")]))
+        try await until("the second reading still selects the best result") { selected() == "terms.txt" && top() == "terms.txt" }
 
         model.query = "leases"
         _ = try await names.answer(.success([file("releases.txt"), file("b leases.txt")]))
