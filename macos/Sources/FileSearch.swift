@@ -93,14 +93,14 @@ struct FileRequest: Sendable, Equatable {
         return word.isEmpty ? words : words + [word]
     }
 
-    /// `patient` gives reading files more than the engine's usual quarter of a second.
-    func encoded(patient: Bool = false) throws -> Data {
+    /// `budget`: milliseconds to read files for, in place of the engine's usual quarter of a second.
+    func encoded(budget: Int? = nil) throws -> Data {
         var fields: [String: Any] = ["q": query, "limit": Self.limit]
         if let pattern {
             fields["op"] = "grep"
             fields["pattern"] = pattern
         }
-        if patient { fields["budget_ms"] = 1000 }
+        if let budget { fields["budget_ms"] = budget }
         return try JSONSerialization.data(withJSONObject: fields)
     }
 

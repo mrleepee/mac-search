@@ -76,6 +76,8 @@ final class FileModel: ObservableObject {
     /// The first index is being built: its progress.
     @Published private(set) var progress: String?
     @Published private(set) var searched = false
+    /// Nothing was found, and some files are still to be read.
+    @Published private(set) var looking = false
     @Published private(set) var fullDiskAccess = true
     @Published private(set) var started: Bool
 
@@ -83,8 +85,9 @@ final class FileModel: ObservableObject {
     private var generation = 0
     /// The results on screen answer the query as typed.
     private var fresh = true
-    /// Return was pressed before they did.
-    private var opensFirst = false
+    /// When Return was pressed before they did.
+    private var opensFirst: Date?
+    private enum Outcome { case done, indexing, unfinished(unread: Bool) }
     private var worker: Task<Void, Never>?
 
     init() {
@@ -131,7 +134,7 @@ final class FileModel: ObservableObject {
     private func refresh() {
         generation += 1
         fresh = false
-        opensFirst = false
+        opensFirst = nil
         guard worker == nil else { return }
         worker = Task {
             var answered = 0, asked = 0, tries = 0
@@ -143,9 +146,16 @@ final class FileModel: ObservableObject {
                     try? await Task.sleep(for: .milliseconds(120))
                     if current != generation { continue }
                 }
-                tries += 1
-                if await answer(current, patient: tries > 1) || tries > 600 {
-                    answered = current
+                // Slow folders get longer each time, then an honest "stopped". Files waiting to be indexed get a few minutes.
+                switch await answer(current, budget: [nil, 1000, 2000][min(tries, 2)]) {
+                case .done: answered = current
+                case .indexing: break
+                case .unfinished(let unread):
+                    tries += 1
+                    if tries >= (unread ? 40 : 3) { answered = current }
+                }
+                if answered == current {
+                    looking = false
                     continue
                 }
                 for _ in 0..<20 where current == generation { try? await Task.sleep(for: .milliseconds(50)) }
@@ -154,30 +164,33 @@ final class FileModel: ObservableObject {
         }
     }
 
-    /// False to ask again: the first index is being built, or nothing was found in the files read so far.
-    private func answer(_ current: Int, patient: Bool) async -> Bool {
+    private func answer(_ current: Int, budget: Int?) async -> Outcome {
         guard let request = FileRequest(query, contents: contents) else {
             show(FileReply(), searched: false)
-            return true
+            return .done
         }
         do {
-            let data = try await client.send(request.encoded(patient: patient))
+            let data = try await client.send(request.encoded(budget: budget))
             let found = try await Task.detached(priority: .userInitiated) { try FileRequest.reply(data) }.value
-            if current == generation { show(found, searched: true) }
-            return !(found.hits.isEmpty && (found.partial || found.unread > 0))
+            let unfinished = found.hits.isEmpty && (found.partial || found.unread > 0)
+            if current == generation {
+                show(found, searched: true)
+                looking = unfinished
+            }
+            return unfinished ? .unfinished(unread: found.unread > 0) : .done
         } catch FileFailure.indexing(let text) {
             if current == generation {
                 show(FileReply(), searched: false)
                 progress = text
             }
-            return false
+            return .indexing
         } catch {
             if current == generation {
                 show(FileReply(), searched: true)
                 self.error = error.localizedDescription
             }
         }
-        return true
+        return .done
     }
 
     private func show(_ found: FileReply, searched: Bool) {
@@ -188,8 +201,9 @@ final class FileModel: ObservableObject {
         progress = nil
         selected = found.hits.first?.id
         fresh = true
-        let opens = opensFirst
-        opensFirst = false
+        // After a longer wait, a file opening would be a surprise.
+        let opens = opensFirst.map { $0.timeIntervalSinceNow > -2 } ?? false
+        opensFirst = nil
         if opens, let hit { open(hit) }
     }
 
@@ -200,7 +214,7 @@ final class FileModel: ObservableObject {
 
     /// Return: open the selected result, once the results match what was typed.
     func submit() {
-        if !fresh { opensFirst = true } else if let hit { open(hit) }
+        if !fresh { opensFirst = Date() } else if let hit { open(hit) }
     }
 
     func open(_ hit: FileHit) {
@@ -301,8 +315,10 @@ struct FilesView: View {
             }
         } else if let progress = model.progress {
             ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
-        } else if model.searched, model.reply.partial || model.reply.unread > 0 {
+        } else if model.looking {
             ContentUnavailableView("No matches yet", systemImage: "doc", description: Text("Still reading your files. Matches appear here when they are found."))
+        } else if model.searched, model.reply.partial || model.reply.unread > 0 {
+            ContentUnavailableView("No matches in the files read", systemImage: "doc", description: Text("Not every file could be read in time. Add in: and a folder to search fewer files."))
         } else if model.searched {
             ContentUnavailableView("No matches", systemImage: "doc", description: Text("Try fewer words or remove a filter."))
         } else {
