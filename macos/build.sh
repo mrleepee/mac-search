@@ -13,6 +13,9 @@ swift_command macos/Tests/MailTests.swift -o "$output/MailTests"
 "$output/MailTests"
 swift_command macos/Sources/FileSearch.swift macos/Tests/FileTests.swift -o "$output/FileTests"
 "$output/FileTests"
+swift_command macos/Sources/{PageReader,DocumentReader}.swift -o "$output/DocumentReader"
+swift_command macos/Sources/{FileSearch,PageReader,Documents}.swift macos/Tests/DocumentTests.swift -o "$output/DocumentTests"
+"$output/DocumentTests" "$output/DocumentReader"
 cargo build --release --locked
 swift_command macos/Sources/{FileSearch,FilesView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
 plutil -lint macos/Info.plist
