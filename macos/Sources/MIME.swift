@@ -1,8 +1,8 @@
 import Foundation
 
-// Bounded, text-only MIME reader for local exports. No WebKit, remote
-// resources, attachment payload decoding, scripts or URL navigation. Works on
-// bytes so that large attachments are stepped over without being copied.
+// Bounded MIME reader for local exports. No WebKit, remote resources, scripts
+// or URL navigation. Works on bytes so that large attachments are stepped over
+// without being copied. They are decoded only to trace a document.
 struct MIME {
     let headers: [String: String]
     let payload: ArraySlice<UInt8>
@@ -245,24 +245,58 @@ struct MIME {
         return nil
     }
 
+    /// A file that came with a message, still encoded.
+    struct Attachment {
+        let name: String
+        fileprivate let payload: ArraySlice<UInt8>
+        fileprivate let encoding: String
+
+        /// The file as it was sent.
+        var data: Data {
+            switch encoding {
+            case "base64": MIME.base64(payload)
+            case "quoted-printable": Data(MIME.quoted(payload))
+            default: Data(payload)
+            }
+        }
+
+        /// The size that the decoded file can have, without decoding it.
+        var size: ClosedRange<Int> {
+            guard encoding == "base64" else {
+                // A byte may be written as three. Line endings may have been two bytes, and the last one may not belong to the file.
+                return max(0, (encoding == "quoted-printable" ? payload.count / 4 : payload.count) - 2)...payload.count * 2
+            }
+            let text = payload.drop(while: TextBytes.isSpace)
+            guard let last = text.lastIndex(where: { !TextBytes.isSpace($0) }) else { return 0...0 }
+            let count = last - text.startIndex + 1
+            // Lines are of one length, all but the last.
+            let line = text.prefix(4096).firstIndex(of: 10).map { $0 - text.startIndex + 1 } ?? count + 1
+            let letters = count - count / line, padding = text[...last].suffix(2).count { $0 == 61 }
+            let size = letters / 4 * 3 - padding
+            return max(0, size - 64)...size + 64
+        }
+    }
+
     func text(attachments: inout [String]) -> String {
-        var end = payload.startIndex
-        return text(attachments: &attachments, end: &end)
+        var end = payload.startIndex, files: [Attachment] = []
+        defer { attachments += files.map(\.name) }
+        return text(files: &files, end: &end)
     }
 
     /// Readable text. `end` moves to where the last part used for it stops, so
     /// the message can later be shown without reading its attachments again.
-    func text(attachments: inout [String], end: inout Int) -> String {
-        text(depth: 0, skip: false, attachments: &attachments, end: &end)
+    func text(files: inout [Attachment], end: inout Int) -> String {
+        text(depth: 0, skip: false, files: &files, end: &end)
     }
 
-    private func text(depth: Int, skip: Bool, attachments: inout [String], end: inout Int) -> String {
+    private func text(depth: Int, skip: Bool, files: inout [Attachment], end: inout Int) -> String {
         guard depth < 8 else { return "" }
         let type = headers["content-type"] ?? "text/plain"
         let disposition = headers["content-disposition"] ?? ""
         let filename = parameter("filename", in: disposition) ?? parameter("name", in: type)
         if filename != nil || disposition.lowercased().hasPrefix("attachment") {
-            attachments.append(filename ?? "Unnamed attachment")
+            files.append(Attachment(name: filename ?? "Unnamed attachment", payload: payload,
+                                    encoding: (headers["content-transfer-encoding"] ?? "").lowercased()))
             return ""
         }
         let kind = type.lowercased()
@@ -272,7 +306,7 @@ struct MIME {
             var parts: [String] = []
             for range in sections(Array(("--" + boundary).utf8)) {
                 let part = MIME(payload[range]).text(depth: depth + 1, skip: skip || alternative && !parts.isEmpty,
-                                                     attachments: &attachments, end: &end)
+                                                     files: &files, end: &end)
                 if !part.isEmpty { parts.append(part) }
             }
             return parts.joined(separator: "\n")

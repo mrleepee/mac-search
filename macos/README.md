@@ -30,6 +30,18 @@ Type a question that ends in a question mark and press Return, or choose **Ask**
 - **How.** Passages are found by their words, and by other words the model suggests, not by meaning. If nothing is found, try the words that the document would use.
 - **Checks.** `target/mail/AnswerTests target/release/fsearch --ask` puts questions about made-up papers to the model and prints its answers.
 
+## Follow a document
+
+Select a file and choose **History**, or choose **History** beside an attachment of a message. Mac Search shows who sent the document and to whom, where its copies are, its other versions, and which one is probably final. **Back** (⌘[) returns to the result.
+
+- **Copies** are found by their contents, so a copy under another name counts too. Plain text with other line endings counts as the same, but is found only under a similar name.
+- **Versions** have a similar name, such as `lease v2` and `Lease signed (1)`, and share at least half of their wording. PDF, Word, RTF, OpenDocument and plain text can be compared with each other. Scans, Pages and Excel files, pictures and very short texts cannot, so those with a similar name are listed under **May belong to it**. So are similar documents with another name from the same conversation.
+- **Which is final** goes by names (signed, then final, then the version number), and dates. When these disagree, no version is named and the signs are listed. That is also so when something that could not be compared, such as a signed scan, may be the final one, or when no name says signed or final and an older version was sent later. A scan that went along in the same conversation under another name is not shown, so look there too. It is a guess from the outside: nobody can tell from a file whether it was agreed.
+- **Dates** are those of the files. Copying or restoring a file can change them.
+- **Limits.** Papers that repeat, such as a monthly `statement.pdf` or `Invoice 12` and `Invoice 13`, can look like versions of one document. Deleted copies are not known. At most 400 files and 400 messages are opened at each step, newest first, and no message over 64 MB. Files over 100 MB that hold no text are compared only when they have the same size. The last line says what was not looked at.
+- **Privacy.** Everything happens on this Mac and nothing is kept. To compare the text of an attachment, it is put in a temporary file that only your user account can read, and removed straight after, or when Mac Search next opens if it was stopped in the middle.
+- **Checks.** `target/mail/HistoryTests target/mail/DocumentReader target/release/fsearch` follows made-up documents through made-up files and mail, and asks the real engine.
+
 ## Let an AI agent ask
 
 An AI agent can ask for something in your files or mail. You see its question, pick the lines it gets, hide words in them, and approve. It gets that text once, and nothing without you. Nothing listens for agents until you add one.
@@ -102,4 +114,4 @@ Bare words search subjects, senders, recipients, filenames and body text. Quoted
 
 This is a snapshot. Re-export and replace to see changes. There is no limit on the size of the selection. Searchable text is held in memory, so memory use follows the amount of text and not the size of attachments. Only the first 64 MiB of a message is read. If the export is moved or changed while open, choose it again. The text-only parser handles common MIME formats, UTF-8, encoded headers and basic HTML. When a message has both plain text and HTML versions, only the plain text is searched. Unusual encodings, malformed exports and encrypted bodies may be incomplete. Header-derived account labels can differ from Mail’s account names. The preview displays up to 12,000 characters per message. Search uses a normalised in-memory copy of the text. Run `target/mail/MailTests --bench 700` to time a generated 700 MiB mailbox.
 
-Only synthetic mail has been tested. Live sync, automatic mailbox discovery and attachment contents are outside this preview.
+Only synthetic mail has been tested. Live sync, automatic mailbox discovery and searching inside attachments are outside this preview.

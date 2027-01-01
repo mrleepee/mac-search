@@ -18,14 +18,16 @@ swift_command macos/Sources/{Question,FileSearch,PageReader,Documents}.swift mac
 "$output/DocumentTests" "$output/DocumentReader"
 swift_command macos/Sources/{FileSearch,Combined}.swift macos/Tests/CombinedTests.swift -o "$output/CombinedTests"
 "$output/CombinedTests"
-swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,Models}.swift macos/Tests/ModelTests.swift -o "$output/ModelTests"
+swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,History,Models}.swift macos/Tests/ModelTests.swift -o "$output/ModelTests"
 "$output/ModelTests"
 swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers}.swift macos/Tests/AnswerTests.swift -o "$output/AnswerTests"
 "$output/AnswerTests"
 swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,Review,Approvals,AgentModel}.swift macos/Tests/ApprovalTests.swift -o "$output/ApprovalTests"
 "$output/ApprovalTests"
+swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,History,Models}.swift macos/Tests/HistoryTests.swift -o "$output/HistoryTests"
+"$output/HistoryTests" "$output/DocumentReader"
 cargo build --release --locked
-swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,Models,Review,Approvals,AgentModel,AgentView,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
+swift_command macos/Sources/{Question,FileSearch,PageReader,Documents,Combined,Answers,History,Models,Review,Approvals,AgentModel,AgentView,HistoryView,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"
 plutil -lint macos/Info.plist
 cp macos/Info.plist "$app/Contents/Info.plist"
 # Replace, never overwrite: the indexer may be running from the old copy.
