@@ -4,12 +4,11 @@ Mac Search is an independent fork of [FSearch 0.2.2](https://github.com/noahdunn
 by Noah Dunnagan, distributed under the [MIT licence](LICENSE).
 The command and Rust crate are still named `fsearch`.
 
-## Native Mail preview
+## Native menu-bar app
 
-Run `./macos/build.sh --open` on Apple Silicon with Swift 6. Click the
-magnifying glass in the menu bar and choose **Try sample mail** or open an
-Apple Mail export. The [Mail guide](macos/README.md) covers search syntax,
-privacy and import limits.
+Run `./macos/build.sh --open` on Apple Silicon with Swift 6 and Rust. Search
+files by name or contents in its window or from the menu bar, or switch to **Mail** to search an Apple Mail export. The
+[app guide](macos/README.md) covers setup, search syntax, privacy and limits.
 
 The [agent isolation pilot](docs/agent-pilot.md) is a separate Rust library
 interface for synthetic projects. Existing CLI and MCP access is unchanged.

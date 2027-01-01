@@ -71,7 +71,8 @@ fn try_lock(f: &std::fs::File) -> bool {
 
 /// Stop the daemon serving `dir`, if one is running, and wait until it has
 /// let go of the socket lock. One already on its way out (say, after a
-/// launchd bootout) is just waited for.
+/// launchd bootout) is just waited for. With the login agent, launchd starts
+/// another at once, maybe before we see the lock free: that is done too.
 pub fn stop(dir: &Path) -> Result<(), String> {
     let path = dir.join("socket.lock");
     let Ok(lock) = std::fs::File::open(&path) else { return Ok(()) };
@@ -80,8 +81,12 @@ pub fn stop(dir: &Path) -> Result<(), String> {
         if try_lock(&lock) {
             return Ok(());
         }
+        let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|&p| p > 1);
+        if killed.is_some() && pid.is_some() && pid != killed {
+            return Ok(());
+        }
         if killed.is_none() {
-            killed = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|&p| p > 1);
+            killed = pid;
             if let Some(pid) = killed {
                 unsafe { libc::kill(pid, libc::SIGTERM) };
             }

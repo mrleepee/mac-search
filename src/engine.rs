@@ -517,7 +517,7 @@ type Resync = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 /// The answer while the first index builds, with its progress.
 fn indexing() -> String {
     let n = walk::LISTED.load(Ordering::Relaxed);
-    format!("indexing: {:.1}M entries so far (the first run lists the whole disk, ~25s)", n as f64 / 1e6)
+    format!("indexing: {:.1}M entries so far (the first run lists the whole disk, which can take a few minutes)", n as f64 / 1e6)
 }
 
 impl Shared {

@@ -1,23 +1,42 @@
-# Mac Search for Mail
+# Mac Search
 
-This Apple Silicon preview runs on macOS 14 or later with a Swift 6 toolchain. Build and open it from the repository root.
+A menu-bar app that searches the files on this Mac and exported mail. This Apple Silicon preview runs on macOS 14 or later. Building it needs a Swift 6 toolchain and Rust. Build and open it from the repository root.
 
 ```bash
 ./macos/build.sh --open
 ```
 
-The script runs the synthetic Mail checks, builds the menu-bar app in `target/mail` and applies a local ad hoc signature. It does not install a login item or start the Rust daemon.
+The script runs the synthetic checks, builds the search engine and the menu-bar app in `target/mail` and applies a local ad hoc signature. It does not install a login item. Indexing starts when you ask for it. Once an index exists, opening the app also starts the background indexer.
 
-Click the magnifying glass in the menu bar and choose **Try sample mail**. Try `from:alex subject:"lease renewal" after:2026-09-01 has:attachment`. It should find Alex’s original message and the name of the PDF.
+## Search files
+
+The search window opens with the app. Closing it leaves the app in the menu bar: click the magnifying glass, or open the app again if the icon is hidden. Stay on **Files** and choose **Index this Mac**. Results update as you type. **Names** finds files and folders, **Contents** finds text inside them.
+
+| Example | Finds |
+|---|---|
+| `invoice ext:pdf` | PDFs with invoice in the name |
+| `report in:~/Documents mtime:<7d` | Recent reports in one folder |
+| `type:image size:>5mb` | Large images |
+| `break clause in:~/Documents` with **Contents** | That phrase inside files |
+
+The [main README](../README.md#queries) lists every filter and what content search covers. With **Contents**, filters with a name (`ext:`, `in:`), `*.ext` and `!folder/` pick the files and everything else is text to find. `git:` filters need an `in:` folder. Use the arrow keys to pick a result and Return to open it. Right-click for **Show in Finder** and **Copy path**, or drag a result out.
+
+- **Full Disk Access.** macOS hides some folders from apps. To include them, add Mac Search under System Settings → Privacy & Security → Full Disk Access, then choose **Check again**. Grant it again after each rebuild, because the ad hoc signature changes.
+- **Background indexer.** The app starts the bundled `fsearch` daemon, which shares one index with the command line and its MCP server. It keeps running after **Quit** so the index stays current. Stop it with `target/release/fsearch stop`, also after a rebuild to move to the new version. If you installed the login agent with `fsearch install --login`, that copy does the indexing: it restarts after `stop`, and it is the one that needs Full Disk Access. The index is in `~/Library/Application Support/FSearch`.
+- **Checks.** `target/mail/FileTests target/release/fsearch` runs real searches against a temporary index. It lists the whole disk once.
+
+## Search mail
+
+Choose **Mail** at the top of the window, then **Try sample mail**. Try `from:alex subject:"lease renewal" after:2026-09-01 has:attachment`. It should find Alex’s original message and the name of the PDF.
 
 ## Choose your own mail
 
 1. In Apple Mail, select a mailbox of any size and choose **Mailbox → Export Mailbox**. Save the export in a private local folder outside workspaces available to agents. The exported files remain on disk and are subject to existing filesystem permissions and other indexers.
 2. In Mac Search, choose **Open exported mail** or **Replace**. Select the exported .mbox package, a standard .mbox file or individual .eml messages. Multi-selection is supported. Each selection replaces all prior messages. You can search while a large export is still being read, and the results fill in.
 3. Use **Open in Mail** on a message with a Message-ID to ask Apple Mail to locate the original. This depends on the message still being available in Mail. The preview does not read Mail’s private database.
-4. **Clear mail** removes the selection from the app. Quit to end the process. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. The app writes no message database, query history or search logs and provides no network or agent interface.
+4. **Clear mail** removes the selection from the app. Quit to end the app. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. Mail search writes no message database, query history or search logs and provides no network or agent interface.
 
-## Search
+## Mail search terms
 
 Results update on every keystroke. A filter that is still being typed, such as `after:2026-0`, is ignored until it is complete.
 
@@ -31,8 +50,8 @@ Results update on every keystroke. A filter that is still being typed, such as `
 
 Bare words search subjects, senders, recipients, filenames and body text. Quoted replies are included. Relevance favours subjects over body text. Threads group matching messages by the first References ID or In-Reply-To. Results are deduplicated by Message-ID after filtering.
 
-## Limits
+## Mail limits
 
 This is a snapshot. Re-export and replace to see changes. There is no limit on the size of the selection. Searchable text is held in memory, so memory use follows the amount of text and not the size of attachments. Only the first 64 MiB of a message is read. If the export is moved or changed while open, choose it again. The text-only parser handles common MIME formats, UTF-8, encoded headers and basic HTML. When a message has both plain text and HTML versions, only the plain text is searched. Unusual encodings, malformed exports and encrypted bodies may be incomplete. Header-derived account labels can differ from Mail’s account names. The preview displays up to 12,000 characters per message. Search uses a normalised in-memory copy of the text. Run `target/mail/MailTests --bench 700` to time a generated 700 MiB mailbox.
 
-Only synthetic data has been tested. Live sync, automatic mailbox discovery, attachment contents, agent sharing and approval controls are outside this preview.
+Only synthetic mail has been tested. Live sync, automatic mailbox discovery, attachment contents, agent sharing and approval controls are outside this preview.

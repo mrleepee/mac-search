@@ -19,6 +19,7 @@ const USAGE: &str = "usage:
   fsearch mcp                   MCP server on stdin/stdout, for coding agents
   fsearch serve                 run the daemon in the foreground
   fsearch status
+  fsearch stop                  stop the daemon (the next search starts it again)
   fsearch install [--login]      copy to ~/.local/bin; --login also starts the daemon at login
                                 (needs Full Disk Access granted to ~/.local/bin/fsearch)
   fsearch uninstall             remove the login agent (keeps the index)
@@ -51,11 +52,13 @@ fn main() {
         None | Some("-h" | "--help") => eprintln!("{USAGE}"),
         Some("serve") => {
             space_efficient();
+            skip_account_home();
             server::serve(data_dir(), home())
         }
         Some("stdio") => stdio(),
         Some("mcp") => mcp::run(data_dir()),
         Some("status") => print_one(&serde_json::json!({"op": "status"}), true),
+        Some("stop") => server::stop(&data_dir()).unwrap_or_else(|e| die(&e)),
         Some("version" | "--version") => println!("fsearch {}", env!("CARGO_PKG_VERSION")),
         Some("bench") => bench(&args[1..].join(" ")),
         Some("install") => install(args.iter().any(|a| a == "--login")),
@@ -67,6 +70,26 @@ fn main() {
             let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
             print_one(&serde_json::json!({"q": q.join(" "), "cwd": cwd}), json);
         }
+    }
+}
+
+/// The engine skips the consent-gated folders under $HOME when it lacks Full
+/// Disk Access. With HOME pointing elsewhere (a test's temporary index) the
+/// whole-disk listing still reaches the account's own home, whose gated
+/// folders would each pop a prompt and block the listing: skip those too.
+fn skip_account_home() {
+    if fsearch::has_full_disk_access() && std::env::var_os("FSEARCH_RESTRICT").is_none() {
+        return;
+    }
+    let account = unsafe {
+        let user = libc::getpwuid(libc::getuid());
+        if user.is_null() || (*user).pw_dir.is_null() {
+            return;
+        }
+        std::ffi::CStr::from_ptr((*user).pw_dir).to_string_lossy().into_owned()
+    };
+    if account.trim_end_matches('/') != home().trim_end_matches('/') {
+        let _ = fsearch::walk::SKIP.set([fsearch::gated(&home()), fsearch::gated(&account)].concat());
     }
 }
 
