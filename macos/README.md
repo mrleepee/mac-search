@@ -30,6 +30,23 @@ Type a question that ends in a question mark and press Return, or choose **Ask**
 - **How.** Passages are found by their words, and by other words the model suggests, not by meaning. If nothing is found, try the words that the document would use.
 - **Checks.** `target/mail/AnswerTests target/release/fsearch --ask` puts questions about made-up papers to the model and prints its answers.
 
+## Let an AI agent ask
+
+An AI agent can ask for something in your files or mail. You see its question, pick the lines it gets, hide words in them, and approve. It gets that text once, and nothing without you. Nothing listens for agents until you add one.
+
+1. Choose **Agents** at the bottom of the window, type a name and choose **Add agent**. Put the settings it shows into the agent’s MCP settings, or run the command for Claude Code. They hold the agent’s key, which is shown once. Give each agent its own.
+2. The agent calls `ask_user_files` with a question and a reason. A notification says who asks, and not what. **Review** opens the request and looks for the words of the question. No model takes part. Change the words to look for something else.
+3. Tick lines. Click a word in a ticked line to hide it everywhere. The source is not named unless you tick that as well. The right side shows exactly what the agent will get, to the byte.
+4. Choose **Approve and send**. The agent collects it with `collect_answer`, within a minute.
+
+- **What the agent can tell.** Until five minutes have passed, it only hears that you have not decided. After that, a refusal, an empty search, an absent user and a made-up receipt all look the same.
+- **What ends an approval.** It lapses after a minute, when the file’s contents change, when the screen locks, when the agent disconnects or is removed, when mail or the text of documents is cleared, and when you take it back.
+- **Limits.** Three open requests, eight connections and twenty requests an hour for each agent, and 16 KiB for each approval. Searching covers what **Ask** covers.
+- **Passwords and keys.** Lines that look like one cannot be ticked, and files named for them are left out. This is a guess from how they look and misses some, so read what you send.
+- **History.** Who asked, when, and how much was sent, for 30 days. Questions and text are not kept.
+- **What this does not stop.** An agent that can open your files itself, or run commands as you, does not need to ask. `fsearch mcp` also searches files without asking, so do not give that to an agent that should ask. The key tells agents apart, but an agent that can read another’s settings could use its key. Approved text may go on to the company that runs the agent.
+- **Checks.** `target/mail/ApprovalTests target/release/fsearch` has two made-up agents ask through the real connection.
+
 ## Search files
 
 | Example | Finds |
@@ -65,7 +82,7 @@ Choose **Mail** beside the search box, then **Try sample mail**. Try `from:alex 
 1. In Apple Mail, select a mailbox of any size and choose **Mailbox → Export Mailbox**. Save the export in a private local folder outside workspaces available to agents. The exported files remain on disk and are subject to existing filesystem permissions and other indexers.
 2. In Mac Search, choose **Open exported mail**, or **Mail → Replace** when mail is already open. Select the exported .mbox package, a standard .mbox file or individual .eml messages. Multi-selection is supported. Each selection replaces all prior messages. You can search while a large export is still being read, and the results fill in.
 3. Use **Open in Mail** on a message with a Message-ID to ask Apple Mail to locate the original. This depends on the message still being available in Mail. The preview does not read Mail’s private database.
-4. **Mail → Clear mail** removes the selection from the app. Quit to end the app. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. Mail search writes no message database, query history or search logs and provides no network or agent interface.
+4. **Mail → Clear mail** removes the selection from the app. Quit to end the app. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. Mail search writes no message database, query history or search logs and provides no network interface. Agents get only the lines that you [approve](#let-an-ai-agent-ask).
 
 ## Mail search terms
 
@@ -85,4 +102,4 @@ Bare words search subjects, senders, recipients, filenames and body text. Quoted
 
 This is a snapshot. Re-export and replace to see changes. There is no limit on the size of the selection. Searchable text is held in memory, so memory use follows the amount of text and not the size of attachments. Only the first 64 MiB of a message is read. If the export is moved or changed while open, choose it again. The text-only parser handles common MIME formats, UTF-8, encoded headers and basic HTML. When a message has both plain text and HTML versions, only the plain text is searched. Unusual encodings, malformed exports and encrypted bodies may be incomplete. Header-derived account labels can differ from Mail’s account names. The preview displays up to 12,000 characters per message. Search uses a normalised in-memory copy of the text. Run `target/mail/MailTests --bench 700` to time a generated 700 MiB mailbox.
 
-Only synthetic mail has been tested. Live sync, automatic mailbox discovery, attachment contents, agent sharing and approval controls are outside this preview.
+Only synthetic mail has been tested. Live sync, automatic mailbox discovery and attachment contents are outside this preview.

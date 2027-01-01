@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// Protocol versions spoken, newest first. A client asking for another one
 /// gets the newest and decides for itself.
-const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// How long a call waits for a first index build before giving up.
 const WAIT_INDEX: Duration = Duration::from_secs(30);
@@ -69,11 +69,11 @@ struct Session {
     asks: std::cell::Cell<usize>,
 }
 
-fn error(id: &Value, code: i64, msg: &str) -> Value {
+pub fn error(id: &Value, code: i64, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
 
-fn result(id: &Value, r: Value) -> Value {
+pub fn result(id: &Value, r: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": r})
 }
 

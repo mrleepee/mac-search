@@ -1,3 +1,4 @@
+mod ask;
 mod frecency;
 mod git;
 mod mcp;
@@ -17,6 +18,7 @@ const USAGE: &str = "usage:
   fsearch <query...> [--json]   search (starts the daemon if needed)
   fsearch stdio                 JSON lines on stdin/stdout
   fsearch mcp                   MCP server on stdin/stdout, for coding agents
+  fsearch agent                 MCP server through which an agent asks, and you approve, in Mac Search
   fsearch serve                 run the daemon in the foreground
   fsearch status
   fsearch stop                  stop the daemon (the next search starts it again)
@@ -57,6 +59,7 @@ fn main() {
         }
         Some("stdio") => stdio(),
         Some("mcp") => mcp::run(data_dir()),
+        Some("agent") => ask::run(&home()),
         Some("status") => print_one(&serde_json::json!({"op": "status"}), true),
         Some("stop") => server::stop(&data_dir()).unwrap_or_else(|e| die(&e)),
         Some("version" | "--version") => println!("fsearch {}", env!("CARGO_PKG_VERSION")),

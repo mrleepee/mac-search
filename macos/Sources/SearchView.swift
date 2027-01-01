@@ -3,6 +3,8 @@ import SwiftUI
 /// The search window: one box, one list, and a preview.
 struct SearchView: View {
     @ObservedObject var model: SearchModel
+    @ObservedObject private var agents: AgentModel
+    private let showAgents: () -> Void
     @ObservedObject private var files: FileModel
     @ObservedObject private var mail: MailModel
     @FocusState private var focused: Bool
@@ -11,8 +13,10 @@ struct SearchView: View {
     /// The offer to read PDFs and scans was turned down. The Documents menu still has it.
     @AppStorage("documentsDeclined") private var declined = false
 
-    init(model: SearchModel) {
+    init(model: SearchModel, agents: AgentModel, showAgents: @escaping () -> Void) {
         self.model = model
+        self.agents = agents
+        self.showAgents = showAgents
         files = model.files
         mail = model.mail
     }
@@ -26,6 +30,10 @@ struct SearchView: View {
             Divider()
             sources
             Divider()
+            if let request = agents.waiting.first {
+                asking(request)
+                Divider()
+            }
             if usesFiles, files.started, !files.fullDiskAccess {
                 access
                 Divider()
@@ -200,6 +208,19 @@ struct SearchView: View {
         if batch.missing > 0 { parts.append("\(batch.missing) without text") }
         if batch.skipped > 0 { parts.append("\(batch.skipped) skipped") }
         return parts.joined(separator: " · ")
+    }
+
+    private func asking(_ request: AgentRequest) -> some View {
+        HStack {
+            Label {
+                Text(agents.waiting.count > 1 ? "\(agents.waiting.count) requests from agents are waiting for you." : "\(request.name) is asking for something from your files or mail.")
+            } icon: { Image(systemName: "questionmark.circle.fill").foregroundStyle(.tint) }
+            Spacer()
+            Button("Review") {
+                agents.page = .request(request.id)
+                showAgents()
+            }
+        }.font(.callout).controlSize(.small).padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     private var access: some View {
@@ -512,6 +533,7 @@ struct SearchView: View {
             }
             Spacer()
             if !model.rows.isEmpty { Text(count).foregroundStyle(.secondary) }
+            Button("Agents") { showAgents() }.help("What AI agents may see")
             Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
         }.controlSize(.small).padding(.horizontal, 14).padding(.vertical, 10)
     }
