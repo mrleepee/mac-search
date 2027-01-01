@@ -164,6 +164,12 @@ import PDFKit
     @MainActor static func live(_ executable: URL, _ home: URL, _ other: DocumentLibrary, _ library: (@escaping DocumentLibrary.Engine, URL) -> DocumentLibrary,
                      _ settled: @MainActor (DocumentLibrary, String, (DocumentStatus) -> Bool) async throws -> Void, _ check: @MainActor (Bool, String) throws -> Void) async throws {
         await other.forget()
+        // Without Full Disk Access the engine skips Documents, so its tests use a folder macOS does not guard.
+        let documents = home.appendingPathComponent("Documents"), papers = home.appendingPathComponent("Papers")
+        try FileManager.default.createDirectory(at: papers, withIntermediateDirectories: true)
+        for name in try FileManager.default.contentsOfDirectory(atPath: documents.path) where name.hasSuffix(".pdf") {
+            try FileManager.default.moveItem(at: documents.appendingPathComponent(name), to: papers.appendingPathComponent(name))
+        }
         setenv("HOME", home.path, 1)
         let client = FileClient(executable: executable)
         let reader = library({ try await client.send($0) }, URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -172,7 +178,7 @@ import PDFKit
             try await settled(reader, "read through the engine") { $0.read == 6 && $0.unread == 0 && $0.scans == 0 }
             func names(_ text: String) async throws -> [String] { try await reader.search(FileRequest(text, contents: true)!).hits.map(\.name).sorted() }
             try check(try await names("break clause") == ["rates (draft) [2].pdf"], "phrase, and a path full of signs")
-            try check(try await names("landlord consent in:\(home.path)/Documents mtime:<7d") == ["consent.pdf"], "filters")
+            try check(try await names("landlord consent in:\(home.path)/Papers mtime:<7d") == ["consent.pdf"], "filters")
             try check(try await names("landlord consent in:\(home.path)/Work").isEmpty, "another folder")
             try check(try await names("landlord consent !*.pdf").isEmpty, "a file type left out")
             try check(try await (names("landlord consent path:consent"), names("landlord consent path:lease")) == (["consent.pdf"], []), "the user's own path filter")
