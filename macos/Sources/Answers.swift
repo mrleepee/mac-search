@@ -54,17 +54,20 @@ enum Ollama {
         return LocalModel(name: model.name) { system, prompt, schema, most in
             var fields: [String: Any] = [
                 "model": model.name, "stream": false, "keep_alive": "5m",
-                "format": try JSONSerialization.jsonObject(with: schema),
                 "options": ["temperature": 0, "num_ctx": context, "num_predict": most],
                 "messages": [["role": "system", "content": system], ["role": "user", "content": prompt]],
             ]
             if model.capabilities?.contains("thinking") == true { fields["think"] = false }
+            // Put in as text, because the model fills in the fields in the order of the schema, and a dictionary has none.
+            var body = try JSONSerialization.data(withJSONObject: fields)
+            body.removeLast()
+            body += Data(",\"format\":".utf8) + schema + Data("}".utf8)
             struct Reply: Decodable {
                 struct Message: Decodable { let content: String }
                 let message: Message
             }
             let data: Data
-            do { data = try await send("/api/chat", JSONSerialization.data(withJSONObject: fields), wait: 180) } catch let error as URLError where error.code != .cancelled {
+            do { data = try await send("/api/chat", body, wait: 180) } catch let error as URLError where error.code != .cancelled {
                 throw AnswerFailure("The model on this Mac did not answer. Check that Ollama is running, and ask again.")
             }
             guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else { throw AnswerFailure("Ollama gave an answer this app does not understand.") }
@@ -168,6 +171,7 @@ struct Answerer: Sendable {
     var model: @Sendable () async throws -> LocalModel = { try await Ollama.find() }
 
     private static let wordSchema = Data(#"{"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"maxItems":8}},"required":["words"]}"#.utf8)
+    /// In this order the model first says whether the answer is there.
     private static let answerSchema = Data(#"""
     {"type":"object","properties":{"found":{"type":"boolean"},"answer":{"type":"string"},"sources":{"type":"array","maxItems":5,"items":{"type":"object",
     "properties":{"passage":{"type":"integer"},"quote":{"type":"string"}},"required":["passage","quote"]}}},"required":["found","answer","sources"]}

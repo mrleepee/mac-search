@@ -517,6 +517,7 @@ struct SearchView: View {
     }
 
     private var count: String {
+        if case .done(let answer, _)? = model.reply, answer.text == nil { return "\(model.rows.count) close \(model.rows.count == 1 ? "match" : "matches")" }
         if model.reply != nil { return "\(model.rows.count) \(model.rows.count == 1 ? "source" : "sources")" }
         func counted(_ count: Int, _ one: String, more: Bool) -> String { "\(count)\(more ? "+" : "") \(one)\(count == 1 && !more ? "" : "s")" }
         var parts: [String] = []
