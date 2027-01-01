@@ -52,6 +52,8 @@ struct DocumentStatus: Sendable, Equatable {
     /// Only in iCloud, so not read.
     var away = 0
     var error: String?
+    /// Something is being read now.
+    var busy: Bool { error == nil && (unread > 0 || scanning) }
 }
 
 struct DocumentFailure: LocalizedError, Equatable {
@@ -397,11 +399,19 @@ actor DocumentStore {
         return lines
     }
 
+    /// Where `folded` holds the words of `pattern` in order, whatever is between them.
+    static func place(_ pattern: String, in folded: String) -> Range<String.Index>? {
+        let words = spaced(tidy(pattern)).folded.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
+        guard !words.isEmpty else { return nil }
+        // Chinese and Japanese characters may be apart in the index and together on show.
+        let start = words[0].range(of: ideograph, options: .regularExpression) == nil ? #"(?<![\p{L}\p{N}])"# : ""
+        return folded.range(of: start + words.joined(separator: #"[^\p{L}\p{N}]*"#), options: .regularExpression)
+    }
+
     /// About two lines of `text` from a few words before `pattern`.
     static func extract(_ text: String, _ pattern: String) -> String {
-        let words = spaced(tidy(pattern)).folded.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
         let folded = text.folded
-        let hit = folded.range(of: #"(?<![\p{L}\p{N}])"# + words.joined(separator: #"[^\p{L}\p{N}]+"#), options: .regularExpression)
+        let hit = place(pattern, in: folded)
         // Folding keeps the number of characters, near enough to place an extract.
         let at = hit.map { folded.distance(from: folded.startIndex, to: $0.lowerBound) } ?? 0
         var start = text.index(text.startIndex, offsetBy: max(0, at - 60), limitedBy: text.endIndex) ?? text.startIndex
@@ -459,7 +469,7 @@ actor DocumentLibrary {
     var current: DocumentStatus { status }
 
     /// Carry on if it was turned on before.
-    func resume() async { if FileManager.default.fileExists(atPath: file.path) { await start() } }
+    func resume() async { if FileManager.default.fileExists(atPath: file.path) { await start() } else { feed.yield(status) } }
 
     /// Turn it on.
     func start() async {
@@ -468,7 +478,12 @@ actor DocumentLibrary {
             await ending.value
             if stopping == ending { stopping = nil }
         }
-        guard worker == nil else { return }
+        guard worker == nil else {
+            // Asked to try again.
+            awake = true
+            nap?.cancel()
+            return
+        }
         status = DocumentStatus(on: true)
         do {
             try connect()
@@ -504,7 +519,8 @@ actor DocumentLibrary {
             await earlier?.value
             await worker?.value
             (store, finder, hurried) = (nil, nil, false)
-            if forgetting { DocumentStore.remove(file) }
+            guard forgetting else { return }
+            DocumentStore.remove(file)
             status = DocumentStatus()
             feed.yield(status)
         }
@@ -530,7 +546,14 @@ actor DocumentLibrary {
         do { try await store?.retryDenied() } catch { status.error = error.localizedDescription }
         // Rounds without news, each of which doubles the wait.
         var calm = 0
-        while !Task.isCancelled, let store {
+        while !Task.isCancelled {
+            if damaged {
+                damaged = false
+                calm = 0
+                DocumentStore.remove(file)
+                do { try connect() } catch { status.error = error.localizedDescription }
+            }
+            guard let store else { return }
             var unfinished = false
             do {
                 listed = .now
@@ -557,13 +580,11 @@ actor DocumentLibrary {
                 continue
             } catch {
                 if Task.isCancelled { return }
-                // Damaged while in use: start again. Otherwise the engine or the disk is in trouble, so try later.
+                // The index is damaged and is made again next, or the engine or the disk is in trouble. Try later.
                 status.scanning = false
                 status.error = error.localizedDescription
-                if (error as? DocumentFailure)?.damaged == true {
-                    DocumentStore.remove(file)
-                    do { try connect() } catch { status.error = error.localizedDescription }
-                }
+                damaged = (error as? DocumentFailure)?.damaged == true
+                if damaged { calm = 0 }
                 feed.yield(status)
             }
             if unfinished { continue }
@@ -575,6 +596,9 @@ actor DocumentLibrary {
             awake = false
         }
     }
+
+    /// The index turned out to be unusable while open.
+    private var damaged = false
 
     /// Somebody is searching, so look for new files soon.
     private var awake = false
@@ -675,6 +699,15 @@ actor DocumentLibrary {
 
     /// Documents holding the request's text, narrowed by its filters. Empty while this is turned off.
     func search(_ request: FileRequest) async throws -> FileReply {
+        do { return try await look(request) } catch let failure as DocumentFailure where failure.damaged {
+            // The worker makes it again.
+            (damaged, awake) = (true, true)
+            nap?.cancel()
+            throw failure
+        }
+    }
+
+    private func look(_ request: FileRequest) async throws -> FileReply {
         var reply = FileReply()
         guard let finder, let pattern = request.pattern, let expression = DocumentStore.expression(pattern) else { return reply }
         wake()

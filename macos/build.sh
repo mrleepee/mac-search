@@ -18,7 +18,7 @@ swift_command macos/Sources/{FileSearch,PageReader,Documents}.swift macos/Tests/
 "$output/DocumentTests" "$output/DocumentReader"
 swift_command macos/Sources/{FileSearch,Combined}.swift macos/Tests/CombinedTests.swift -o "$output/CombinedTests"
 "$output/CombinedTests"
-swift_command macos/Sources/{FileSearch,Combined,Models}.swift macos/Tests/ModelTests.swift -o "$output/ModelTests"
+swift_command macos/Sources/{FileSearch,PageReader,Documents,Combined,Models}.swift macos/Tests/ModelTests.swift -o "$output/ModelTests"
 "$output/ModelTests"
 cargo build --release --locked
 swift_command macos/Sources/{FileSearch,PageReader,Documents,Combined,Models,SearchView,MacSearch}.swift -o "$app/Contents/MacOS/MacSearch"

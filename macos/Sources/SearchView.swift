@@ -30,7 +30,7 @@ struct SearchView: View {
                 access
                 Divider()
             }
-            if usesFiles, model.scope != .names, files.started, !files.reading.on, !declined {
+            if usesFiles, model.scope != .names, files.started, files.reading?.on == false, !declined {
                 offer
                 Divider()
             }
@@ -97,7 +97,7 @@ struct SearchView: View {
         HStack(spacing: 14) {
             if usesFiles {
                 fileSource
-                if files.started { documentSource }
+                if files.started, let reading = files.reading { documentSource(reading) }
             }
             if usesMail { mailSource }
             Spacer(minLength: 0)
@@ -125,21 +125,23 @@ struct SearchView: View {
         }
     }
 
-    @ViewBuilder private var documentSource: some View {
-        let reading = files.reading
-        if reading.unread > 0 || reading.scanning {
+    @ViewBuilder private func documentSource(_ reading: DocumentStatus) -> some View {
+        if reading.busy {
             ProgressView().controlSize(.mini)
             Text(reading.unread > 0 ? "Reading PDFs · \(reading.unread) left" : "Reading scans · \(reading.scans) left").monospacedDigit()
         }
         Menu("Documents") {
             if reading.on {
-                if let error = reading.error { Text(error) }
-                Text("\(reading.read) PDFs and scans read")
-                if reading.scans > 0, !reading.scanning { Text("\(reading.scans) scans wait until this Mac is plugged in and idle") }
-                if reading.locked > 0 { Text("\(reading.locked) need a password") }
+                if let error = reading.error {
+                    Text(error)
+                    Button("Try again") { files.readDocuments() }
+                }
+                Text("PDFs and scans read: \(reading.read)")
+                if reading.scans > 0, !reading.scanning { counted(reading.scans, "scan waits until this Mac is plugged in and idle", "scans wait until this Mac is plugged in and idle") }
+                if reading.locked > 0 { counted(reading.locked, "needs a password", "need a password") }
                 if reading.failed > 0 { Text("\(reading.failed) could not be read in full") }
                 if reading.denied > 0 { Text("\(reading.denied) could not be opened") }
-                if reading.away > 0 { Text("\(reading.away) are only in iCloud") }
+                if reading.away > 0 { counted(reading.away, "is only in iCloud", "are only in iCloud") }
                 Divider()
                 Button("Read waiting scans now") { files.readScansNow() }.disabled(reading.scans == 0 || reading.scanning)
                 Button("Stop and delete their text…") { forgetting = true }
@@ -155,6 +157,8 @@ struct SearchView: View {
             Text("The documents themselves stay. Reading them again later can take hours.")
         }
     }
+
+    private func counted(_ count: Int, _ one: String, _ more: String) -> Text { Text("\(count) \(count == 1 ? one : more)") }
 
     private var offer: some View {
         HStack {
@@ -226,9 +230,9 @@ struct SearchView: View {
             ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
         } else if !model.finished {
             ContentUnavailableView("No matches yet", systemImage: "magnifyingglass", description: Text("Still looking. Matches appear here when they are found."))
-        } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial {
+        } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial || files.documents.reply.partial {
             ContentUnavailableView("No matches in the files read", systemImage: "doc", description: Text("Not every file could be read in time. Add in: and a folder to search fewer files."))
-        } else if usesFiles, model.scope != .names, files.reading.unread + files.reading.scans > 0 {
+        } else if usesFiles, model.scope != .names, let reading = files.reading, reading.unread + reading.scans > 0 {
             ContentUnavailableView("No matches yet", systemImage: "doc.text.viewfinder", description: Text("Some PDFs and scans are still to be read. The Documents menu says how many."))
         } else {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try fewer words or remove a filter."))
@@ -309,15 +313,24 @@ struct SearchView: View {
         return "Page \(page)"
     }
 
+    /// The text from just before the first match, so that a narrow row still shows it.
+    private func near(_ text: String) -> String {
+        guard let found = ([model.plan.terms.joined(separator: " ")] + model.plan.terms).lazy.compactMap({ Highlight.range(of: $0, in: text) }).first,
+              text.distance(from: text.startIndex, to: found.lowerBound) > 24 else { return text }
+        let early = text.index(found.lowerBound, offsetBy: -12)
+        let start = text[early..<found.lowerBound].firstIndex(of: " ").map { text.index(after: $0) } ?? found.lowerBound
+        return "…" + text[start...]
+    }
+
     private func line(_ hit: FileHit) -> some View {
         HStack(spacing: 8) {
             Image(nsImage: NSWorkspace.shared.icon(forFile: hit.path)).resizable().frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {
                 marked(hit.name).fontWeight(.medium)
-                if let line = hit.lines.first { 
+                if let line = hit.lines.first {
                     HStack(spacing: 5) {
                         if let page = place(line, hit) { Text(page).foregroundStyle(.secondary).layoutPriority(1) }
-                        marked(line.text.trimmingCharacters(in: .whitespaces))
+                        marked(near(line.text.trimmingCharacters(in: .whitespaces)))
                     }.font(.callout)
                 }
                 Text(hit.folder).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
