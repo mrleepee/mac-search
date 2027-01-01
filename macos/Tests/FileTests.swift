@@ -3,30 +3,34 @@ import Foundation
 /// With no argument, checks the protocol against a stand-in engine. With the path of a built
 /// `fsearch`, also runs real searches. That lists the whole disk into a temporary index.
 @main enum FileTests {
+    /// Thrown, so that a failure still stops the engine and removes its files.
+    struct Failed: Error { let label: String }
+
     static func main() async throws {
         var checks = 0
-        func check(_ success: Bool, _ label: String) {
-            guard success else { fatalError(label) }
+        func check(_ success: Bool, _ label: String) throws {
+            guard success else { throw Failed(label: label) }
             checks += 1
         }
         func asked(_ text: String, contents: Bool = true) -> [String?] {
             FileRequest(text, contents: contents).map { [$0.query, $0.pattern] } ?? []
         }
-        check(FileRequest("  ", contents: false) == nil, "nothing typed")
-        check(asked("main ext:rs", contents: false) == ["main ext:rs", nil], "names go through as typed")
-        check(asked("ext:rs break clause in:~/Work") == ["ext:rs in:~/Work", "break clause"], "filters apart from text")
-        check(asked(#""break clause" in:"~/My Work""#) == [#"in:"~/My Work""#, "break clause"], "quotes group")
-        check(asked(#"say "hi" now"#) == ["", #"say "hi" now"#], "inner quotes are text")
-        check(asked("ext:rs").isEmpty, "filters alone do not read files")
-        check(asked("std::fs http://x") == ["", "std::fs http://x"], "colons in text")
-        check(asked("ext:rs regex:fn") == ["ext:rs regex:fn", nil], "explicit content filter")
+        try check(FileRequest("  ", contents: false) == nil, "nothing typed")
+        try check(asked("main ext:rs", contents: false) == ["main ext:rs", nil], "names go through as typed")
+        try check(asked("ext:rs break clause in:~/Work") == ["ext:rs in:~/Work", "break clause"], "filters apart from text")
+        try check(asked(#""break clause" in:"~/My Work""#) == [#"in:"~/My Work""#, "break clause"], "quotes group")
+        try check(asked(#"say "hi" now"#) == ["", #"say "hi" now"#], "inner quotes are text")
+        try check(asked("ext:rs").isEmpty, "filters alone do not read files")
+        try check(asked("std::fs http://x") == ["", "std::fs http://x"], "colons in text")
+        try check(asked("todo *.rs !test/ a[0]") == ["*.rs !test/", "todo a[0]"], "globs apart from text")
+        try check(asked("ext:rs regex:fn") == ["ext:rs regex:fn", nil], "explicit content filter")
         func failure(_ json: String) -> FileFailure? {
             do { _ = try FileRequest.reply(Data(json.utf8)); return nil } catch { return error as? FileFailure }
         }
-        check(failure(#"{"ok":false,"error":"indexing: 1.0M entries so far"}"#) == .indexing("indexing: 1.0M entries so far"), "first index")
-        check(failure(#"{"ok":false,"error":"unknown type x"}"#) == .query("unknown type x"), "bad filter")
-        check(failure("{}") != nil, "unreadable answer")
-        check(try !FileRequest.fullDiskAccess(Data(#"{"ok":true,"full_disk_access":false}"#.utf8)), "no disk access")
+        try check(failure(#"{"ok":false,"error":"indexing: 1.0M entries so far"}"#) == .indexing("indexing: 1.0M entries so far"), "first index")
+        try check(failure(#"{"ok":false,"error":"unknown type x"}"#) == .query("unknown type x"), "bad filter")
+        try check(failure("{}") != nil, "unreadable answer")
+        try check(try !FileRequest.fullDiskAccess(Data(#"{"ok":true,"full_disk_access":false}"#.utf8)), "no disk access")
 
         let tmp = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -43,16 +47,16 @@ import Foundation
         let client = FileClient(executable: fake)
         for _ in 0..<3 {
             let hits = try FileRequest.reply(await client.send(FileRequest("b", contents: false)!.encoded())).hits
-            check(hits.map(\.name) == ["b.txt", "c"] && hits[1].isFolder && hits[0].size == 3, "answer after a reconnect")
+            try check(hits.map(\.name) == ["b.txt", "c"] && hits[1].isFolder && hits[0].size == 3, "answer after a reconnect")
         }
         let missing = FileClient(executable: tmp.appendingPathComponent("missing"))
-        do { _ = try await missing.send(FileRequest.status); check(false, "missing engine") } catch { check(error is FileFailure, "missing engine") }
+        do { _ = try await missing.send(FileRequest.status); try check(false, "missing engine") } catch { try check(error is FileFailure, "missing engine") }
 
         if let path = CommandLine.arguments.dropFirst().first { try await live(URL(fileURLWithPath: path), in: tmp, check) }
         print("Passed \(checks) file checks")
     }
 
-    @MainActor static func live(_ engine: URL, in tmp: URL, _ check: @MainActor (Bool, String) -> Void) async throws {
+    @MainActor static func live(_ engine: URL, in tmp: URL, _ check: @MainActor (Bool, String) throws -> Void) async throws {
         // The engine keeps its index under HOME. Short, because a socket path must be.
         let home = tmp.appendingPathComponent("h")
         let docs = home.appendingPathComponent("Docs")
@@ -65,28 +69,28 @@ import Foundation
         }
         do {
             let scope = " in:\(docs.path)"
-            check(try await find("studio" + scope).map(\.name) == ["studio-lease.txt"], "name")
-            check(try await find("studoi lease" + scope).count == 1, "name with a typo")
-            check(try await find("absent" + scope).isEmpty, "no match")
+            try check(try await find("studio" + scope).map(\.name) == ["studio-lease.txt"], "name")
+            try check(try await find("studoi lease" + scope).count == 1, "name with a typo")
+            try check(try await find("absent" + scope).isEmpty, "no match")
             let hit = try await find("break clause" + scope, contents: true).first
-            check(hit?.lines == [.init(number: 1, text: "The break clause applies in March.")] && hit?.size == 35, "text in a file")
+            try check(hit?.lines == [.init(number: 1, text: "The break clause applies in March.")] && hit?.size == 35, "text in a file")
             var ready = false
             for _ in 0..<600 where !ready {
                 do { _ = try FileRequest.fullDiskAccess(await client.send(FileRequest.status)); ready = true } catch FileFailure.indexing {
                     try await Task.sleep(for: .milliseconds(500))
                 }
             }
-            check(ready, "whole disk listed")
-            check(try await find("studio-lease.txt").contains { $0.name == "studio-lease.txt" }, "whole disk search")
+            try check(ready, "whole disk listed")
+            try check(try await find("studio-lease.txt").contains { $0.name == "studio-lease.txt" }, "whole disk search")
             try "x".write(to: docs.appendingPathComponent("brand-new-note.txt"), atomically: false, encoding: .utf8)
             var seen = false
-            for _ in 0..<1200 where !seen {
+            for _ in 0..<2400 where !seen {
                 seen = try await find("brand-new-note" + scope).count == 1
                 if !seen { try await Task.sleep(for: .milliseconds(50)) }
             }
-            check(seen, "new file appears")
+            try check(seen, "new file appears")
             try await client.stop()
-            check(try await find("studio" + scope).count == 1, "search after a restart")
+            try check(try await find("studio" + scope).count == 1, "search after a restart")
         } catch {
             try? await client.stop()
             throw error

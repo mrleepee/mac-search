@@ -59,13 +59,17 @@ struct FileRequest: Sendable, Equatable {
             let word = word.hasPrefix("!") ? word.dropFirst() : word[...]
             return word.contains(":") ? String(word.prefix { $0 != ":" }) : ""
         }
+        /// `*.rs`, `!*.rs` and `!test/` pick files. Other stars and brackets may be text to find.
+        func picks(_ word: String) -> Bool {
+            Self.filters.contains(key(word)) || word.hasPrefix("*.") || word.hasPrefix("!*.") || (word.hasPrefix("!") && word.hasSuffix("/") && word.count > 2)
+        }
         guard contents, !words.contains(where: { Self.contentFilters.contains(key($0)) }) else {
             query = text
             pattern = nil
             return
         }
-        query = words.filter { Self.filters.contains(key($0)) }.joined(separator: " ")
-        let wanted = words.filter { !Self.filters.contains(key($0)) }.joined(separator: " ")
+        query = words.filter(picks).joined(separator: " ")
+        let wanted = words.filter { !picks($0) }.joined(separator: " ")
         // Quotes around the whole text only group it. Any others are part of what to find.
         let inner = wanted.dropFirst().dropLast()
         let quoted = wanted.count > 1 && wanted.hasPrefix("\"") && wanted.hasSuffix("\"") && !inner.contains("\"")
@@ -89,12 +93,14 @@ struct FileRequest: Sendable, Equatable {
         return word.isEmpty ? words : words + [word]
     }
 
-    func encoded() throws -> Data {
+    /// `patient` gives reading files more than the engine's usual quarter of a second.
+    func encoded(patient: Bool = false) throws -> Data {
         var fields: [String: Any] = ["q": query, "limit": Self.limit]
         if let pattern {
             fields["op"] = "grep"
             fields["pattern"] = pattern
         }
+        if patient { fields["budget_ms"] = 1000 }
         return try JSONSerialization.data(withJSONObject: fields)
     }
 

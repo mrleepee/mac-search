@@ -6,11 +6,11 @@ A menu-bar app that searches the files on this Mac and exported mail. This Apple
 ./macos/build.sh --open
 ```
 
-The script runs the synthetic checks, builds the search engine and the menu-bar app in `target/mail` and applies a local ad hoc signature. It does not install a login item or start indexing.
+The script runs the synthetic checks, builds the search engine and the menu-bar app in `target/mail` and applies a local ad hoc signature. It does not install a login item. Indexing starts when you ask for it. Once an index exists, opening the app also starts the background indexer.
 
 ## Search files
 
-Click the magnifying glass in the menu bar, stay on **Files** and choose **Index this Mac**. Results update as you type. **Names** finds files and folders, **Contents** finds text inside them.
+The search window opens with the app. Closing it leaves the app in the menu bar: click the magnifying glass, or open the app again if the icon is hidden. Stay on **Files** and choose **Index this Mac**. Results update as you type. **Names** finds files and folders, **Contents** finds text inside them.
 
 | Example | Finds |
 |---|---|
@@ -19,10 +19,10 @@ Click the magnifying glass in the menu bar, stay on **Files** and choose **Index
 | `type:image size:>5mb` | Large images |
 | `break clause in:~/Documents` with **Contents** | That phrase inside files |
 
-The [main README](../README.md#queries) lists every filter and what content search covers. Use the arrow keys to pick a result and Return to open it. Right-click for **Show in Finder** and **Copy path**, or drag a result out.
+The [main README](../README.md#queries) lists every filter and what content search covers. With **Contents**, filters with a name (`ext:`, `in:`), `*.ext` and `!folder/` pick the files and everything else is text to find. `git:` filters need an `in:` folder. Use the arrow keys to pick a result and Return to open it. Right-click for **Show in Finder** and **Copy path**, or drag a result out.
 
 - **Full Disk Access.** macOS hides some folders from apps. To include them, add Mac Search under System Settings → Privacy & Security → Full Disk Access, then choose **Check again**. Grant it again after each rebuild, because the ad hoc signature changes.
-- **Background indexer.** The app starts the bundled `fsearch` daemon, which shares one index with the command line and its MCP server. It keeps running after **Quit** so the index stays current. Stop it with `target/release/fsearch stop`, also after a rebuild to move to the new version. The index is in `~/Library/Application Support/FSearch`.
+- **Background indexer.** The app starts the bundled `fsearch` daemon, which shares one index with the command line and its MCP server. It keeps running after **Quit** so the index stays current. Stop it with `target/release/fsearch stop`, also after a rebuild to move to the new version. If you installed the login agent with `fsearch install --login`, that copy does the indexing: it restarts after `stop`, and it is the one that needs Full Disk Access. The index is in `~/Library/Application Support/FSearch`.
 - **Checks.** `target/mail/FileTests target/release/fsearch` runs real searches against a temporary index. It lists the whole disk once.
 
 ## Search mail

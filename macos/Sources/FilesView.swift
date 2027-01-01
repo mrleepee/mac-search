@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // In the Dock and the app switcher while the window is open.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        window?.deminiaturize(nil)
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -70,6 +71,8 @@ final class FileModel: ObservableObject {
     @Published private(set) var reply = FileReply()
     @Published var selected: String?
     @Published private(set) var error: String?
+    /// What went wrong with an action on a result. The results stay.
+    @Published private(set) var notice: String?
     /// The first index is being built: its progress.
     @Published private(set) var progress: String?
     @Published private(set) var searched = false
@@ -78,6 +81,10 @@ final class FileModel: ObservableObject {
 
     private let client = FileClient(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/fsearch"))
     private var generation = 0
+    /// The results on screen answer the query as typed.
+    private var fresh = true
+    /// Return was pressed before they did.
+    private var opensFirst = false
     private var worker: Task<Void, Never>?
 
     init() {
@@ -116,40 +123,53 @@ final class FileModel: ObservableObject {
                 try await client.stop()
                 start()
                 refresh()
-            } catch { self.error = error.localizedDescription }
+            } catch { notice = error.localizedDescription }
         }
     }
 
     /// Answer the newest query. While one is being answered, those typed since wait, and only the last is asked.
     private func refresh() {
         generation += 1
+        fresh = false
+        opensFirst = false
         guard worker == nil else { return }
         worker = Task {
-            var answered = 0
+            var answered = 0, asked = 0, tries = 0
             while answered != generation {
                 let current = generation
+                if current != asked { (asked, tries) = (current, 0) }
                 // Names take well under a millisecond. Reading files is worth a pause in the typing.
-                if contents {
+                if contents, tries == 0 {
                     try? await Task.sleep(for: .milliseconds(120))
                     if current != generation { continue }
                 }
-                if await answer(current) { answered = current } else { try? await Task.sleep(for: .milliseconds(500)) }
+                tries += 1
+                if await answer(current, patient: tries > 1) || tries > 600 {
+                    answered = current
+                    continue
+                }
+                for _ in 0..<20 where current == generation { try? await Task.sleep(for: .milliseconds(50)) }
             }
             worker = nil
         }
     }
 
-    /// False to ask again, while the first index is being built.
-    private func answer(_ current: Int) async -> Bool {
+    /// False to ask again: the first index is being built, or nothing was found in the files read so far.
+    private func answer(_ current: Int, patient: Bool) async -> Bool {
         guard let request = FileRequest(query, contents: contents) else {
             show(FileReply(), searched: false)
             return true
         }
         do {
-            let data = try await client.send(request.encoded())
+            let data = try await client.send(request.encoded(patient: patient))
             let found = try await Task.detached(priority: .userInitiated) { try FileRequest.reply(data) }.value
             if current == generation { show(found, searched: true) }
-        } catch FileFailure.indexing {
+            return !(found.hits.isEmpty && (found.partial || found.unread > 0))
+        } catch FileFailure.indexing(let text) {
+            if current == generation {
+                show(FileReply(), searched: false)
+                progress = text
+            }
             return false
         } catch {
             if current == generation {
@@ -164,7 +184,13 @@ final class FileModel: ObservableObject {
         reply = found
         self.searched = searched
         error = nil
+        notice = nil
+        progress = nil
         selected = found.hits.first?.id
+        fresh = true
+        let opens = opensFirst
+        opensFirst = false
+        if opens, let hit { open(hit) }
     }
 
     func move(_ step: Int) {
@@ -172,8 +198,13 @@ final class FileModel: ObservableObject {
         selected = reply.hits[min(max(at + step, 0), reply.hits.count - 1)].id
     }
 
+    /// Return: open the selected result, once the results match what was typed.
+    func submit() {
+        if !fresh { opensFirst = true } else if let hit { open(hit) }
+    }
+
     func open(_ hit: FileHit) {
-        if !NSWorkspace.shared.open(hit.url) { error = "Could not open \(hit.name). It may have been moved or deleted." }
+        if !NSWorkspace.shared.open(hit.url) { notice = "Could not open \(hit.name). It may have been moved or deleted." }
     }
 
     func reveal(_ hit: FileHit) { NSWorkspace.shared.activateFileViewerSelecting([hit.url]) }
@@ -212,7 +243,7 @@ struct FilesView: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField(model.contents ? "Search inside files" : "Search files and folders by name", text: $model.query)
                 .textFieldStyle(.plain).font(.title3).focused($focused).disabled(!model.started)
-                .onSubmit { if let hit = model.hit { model.open(hit) } }
+                .onSubmit { model.submit() }
                 .onKeyPress(.downArrow) { model.move(1); return .handled }
                 .onKeyPress(.upArrow) { model.move(-1); return .handled }
             if !model.query.isEmpty {
@@ -234,7 +265,7 @@ struct FilesView: View {
             Text("Type part of a name. Small typos are fine. Add filters to narrow it down.")
             Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb\nkind:folder photos\n'exact ^starts ends$ !without")
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            Text("Contents looks for your text inside files. The same filters work there.")
+            Text("Contents looks for your text inside files. Filters such as ext: and in: work there too.")
             Text("Return opens the selected file.").foregroundStyle(.secondary)
         }.padding(18).frame(width: 380)
     }
@@ -270,6 +301,8 @@ struct FilesView: View {
             }
         } else if let progress = model.progress {
             ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
+        } else if model.searched, model.reply.partial || model.reply.unread > 0 {
+            ContentUnavailableView("No matches yet", systemImage: "doc", description: Text("Still reading your files. Matches appear here when they are found."))
         } else if model.searched {
             ContentUnavailableView("No matches", systemImage: "doc", description: Text("Try fewer words or remove a filter."))
         } else {
@@ -335,7 +368,11 @@ struct FilesView: View {
 
     private var footer: some View {
         HStack {
-            Label("Index stays on this Mac", systemImage: "internaldrive").foregroundStyle(.secondary).font(.caption)
+            if let notice = model.notice {
+                Label(notice, systemImage: "exclamationmark.triangle").font(.caption).lineLimit(1)
+            } else {
+                Label("Index stays on this Mac", systemImage: "internaldrive").foregroundStyle(.secondary).font(.caption)
+            }
             Spacer()
             if model.reply.unread > 0 { Text("Still reading \(model.reply.unread) files").foregroundStyle(.secondary) }
             if !model.reply.hits.isEmpty {
