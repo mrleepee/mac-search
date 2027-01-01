@@ -15,29 +15,32 @@ struct MacSearchApp: App {
 
 @MainActor
 final class MailModel: ObservableObject {
-    @Published var query = "" { didSet { search() } }
-    @Published var newest = false { didSet { search() } }
-    @Published var grouped = true { didSet { search() } }
+    @Published var query = "" { didSet { if query != oldValue { limit = Self.page; search() } } }
+    @Published var newest = false { didSet { limit = Self.page; search() } }
+    @Published var grouped = true { didSet { limit = Self.page; search() } }
     @Published var batch: MailImport?
-    @Published var groups: [ResultGroup] = []
+    @Published var results = MailResults()
     @Published var terms: [String] = []
-    @Published var selected: UUID?
+    @Published var selected: Int?
     @Published var error: String?
     @Published var loading = false
     @Published var demo = false
+    private static let page = 100
+    private var limit = MailModel.page
     private var worker: Task<Void, Never>?
-    private var pending: Task<[ResultGroup], Error>?
+    private var reader: Task<Void, Never>?
 
     func clear() {
+        reader?.cancel()
         worker?.cancel()
-        pending?.cancel()
-        pending = nil
+        reader = nil
         worker = nil
         batch = nil
-        groups = []
+        results = MailResults()
         selected = nil
         terms = []
         error = nil
+        loading = false
         demo = false
         query = ""
     }
@@ -55,47 +58,70 @@ final class MailModel: ObservableObject {
 
     func load(_ urls: [URL]) {
         clear()
+        if urls.isEmpty {
+            demo = true
+            batch = try? MailImport.demo()
+            return search()
+        }
         loading = true
-        demo = urls.isEmpty
-        Task {
-            defer { loading = false }
+        reader = Task {
+            // Show what has been read so far, skipping updates that arrive
+            // faster than the list can use them.
+            let (updates, feed) = AsyncStream.makeStream(of: MailImport.self, bufferingPolicy: .bufferingNewest(1))
+            async let complete = Self.read(urls, into: feed)
             do {
-                batch = try await Task.detached(priority: .userInitiated) {
-                    try urls.isEmpty ? MailImport.demo() : MailImport.load(urls)
-                }.value
-                search()
+                for await partial in updates {
+                    batch = partial
+                    if partial.count > 0 { search(keeping: true) }
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+                let mail = try await complete
+                try Task.checkCancellation()
+                batch = mail
+                loading = false
+                search(keeping: true)
             } catch {
+                // A newer selection or Clear mail owns the state after a cancel.
+                guard !Task.isCancelled else { return }
+                clear()
                 self.error = (error as? MailImport.Failure)?.errorDescription ?? "Could not read this export. Choose a local file."
             }
         }
     }
 
-    func search() {
+    private nonisolated static func read(_ urls: [URL], into feed: AsyncStream<MailImport>.Continuation) async throws -> MailImport {
+        defer { feed.finish() }
+        return try await MailImport.load(urls) { feed.yield($0) }
+    }
+
+    /// Replaces the results once new ones are ready, so the list stays put
+    /// while typing. `keeping` also preserves the selected message.
+    func search(keeping: Bool = false) {
         worker?.cancel()
-        pending?.cancel()
-        pending = nil
         worker = nil
-        selected = nil
-        groups = []
-        terms = []
-        error = nil
         guard let batch else { return }
-        worker = Task {
+        let known = Dictionary(results.groups.flatMap(\.letters).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        worker = Task { [query, newest, grouped, limit] in
             do {
-                try await Task.sleep(for: .milliseconds(100))
-                let search = try MailSearch(query)
-                let task = Task.detached(priority: .userInitiated) { [newest, grouped] in
-                    try search.results(batch.letters, newest: newest, grouped: grouped)
-                }
-                pending = task
-                let found = try await task.value
+                let search = try MailSearch(query, typing: true)
+                let found = try await search.results(batch, newest: newest, grouped: grouped, limit: limit, known: known)
                 try Task.checkCancellation()
                 terms = search.highlights
-                groups = found
-                selected = found.first?.letters.first?.id
-            } catch is CancellationError { return }
-            catch { self.error = error.localizedDescription }
+                results = found
+                error = nil
+                let kept = keeping && found.groups.contains { $0.letters.contains { $0.id == selected } }
+                if !kept { selected = found.groups.first?.letters.first?.id }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.error = error.localizedDescription
+            }
         }
+    }
+
+    func showMore() {
+        guard results.shown >= limit, results.shown < results.messages else { return }
+        limit = results.shown + 2 * Self.page
+        search(keeping: true)
     }
 
     func openMail(_ url: URL) {
@@ -131,17 +157,17 @@ struct Palette: View {
                     }
             }.padding(16)
             Divider()
-            if model.loading {
-                Spacer()
-                ProgressView("Reading the selected export…")
-                Spacer()
-            } else if let batch = model.batch {
+            if let batch = model.batch {
                 controls(batch)
                 Divider()
                 if let error = model.error {
-                    ContentUnavailableView(error, systemImage: "text.magnifyingglass")
-                } else if model.groups.isEmpty {
-                    ContentUnavailableView("No matches", systemImage: "envelope", description: Text("Try a shorter search or remove a filter."))
+                    Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 6)
+                    Divider()
+                }
+                if model.results.groups.isEmpty {
+                    ContentUnavailableView(model.loading ? "No matches yet" : "No matches", systemImage: "envelope",
+                                           description: Text(model.loading ? "Still reading the export." : "Try a shorter search or remove a filter."))
                 } else {
                     HStack(spacing: 0) {
                         results.frame(width: 295)
@@ -149,6 +175,10 @@ struct Palette: View {
                         preview.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
+            } else if model.loading {
+                Spacer()
+                ProgressView("Reading the selected export…")
+                Spacer()
             } else {
                 welcome
             }
@@ -157,7 +187,7 @@ struct Palette: View {
         }
         .frame(width: 740, height: 504)
         .onAppear { focused = true }
-        .onChange(of: model.loading) { _, loading in focused = !loading }
+        .onChange(of: model.batch == nil) { _, empty in focused = !empty }
     }
 
     private var welcome: some View {
@@ -176,9 +206,14 @@ struct Palette: View {
 
     private func controls(_ batch: MailImport) -> some View {
         HStack(spacing: 12) {
-            Text(model.demo ? "Sample mail" : "Imported \(batch.loaded.formatted(date: .omitted, time: .shortened))")
-                .fontWeight(.medium)
-            Text("\(batch.letters.count) loaded · \(batch.missing) without text · \(batch.skipped) skipped")
+            if model.loading {
+                ProgressView(value: batch.progress).frame(width: 90)
+                Text("Reading \(batch.progress.formatted(.percent.precision(.fractionLength(0))))").fontWeight(.medium).monospacedDigit()
+            } else {
+                Text(model.demo ? "Sample mail" : "Imported \(batch.loaded.formatted(date: .omitted, time: .shortened))")
+                    .fontWeight(.medium)
+            }
+            Text("\(batch.count) loaded · \(batch.missing) without text · \(batch.skipped) skipped")
                 .foregroundStyle(.secondary)
             Spacer()
             Toggle("Threads", isOn: $model.grouped).toggleStyle(.checkbox)
@@ -191,7 +226,7 @@ struct Palette: View {
 
     private var results: some View {
         List(selection: $model.selected) {
-            ForEach(model.groups) { group in
+            ForEach(model.results.groups) { group in
                 ForEach(group.letters) { letter in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -201,18 +236,22 @@ struct Palette: View {
                             if let date = letter.sent { Text(date.formatted(.dateTime.day().month(.abbreviated).year(.twoDigits))).font(.caption).foregroundStyle(.secondary) }
                         }
                         marked(letter.subject)
-                        marked(snippet(letter.body)).font(.callout).foregroundStyle(.secondary)
+                        marked(letter.snippet).font(.callout).foregroundStyle(.secondary)
                     }
                     .lineLimit(1).padding(.vertical, 5)
                     .padding(.leading, group.letters.first?.id == letter.id ? 0 : 16)
                     .tag(letter.id)
                 }
             }
+            if model.results.shown < model.results.messages {
+                Text("Loading more…").font(.caption).foregroundStyle(.secondary).onAppear { model.showMore() }
+                    .id(model.results.shown)
+            }
         }.listStyle(.sidebar).scrollContentBackground(.hidden)
     }
 
     @ViewBuilder private var preview: some View {
-        if let item = model.groups.lazy.compactMap({ group in
+        if let item = model.results.groups.lazy.compactMap({ group in
             group.letters.first(where: { $0.id == model.selected })
         }).first {
             ScrollView {
@@ -240,16 +279,6 @@ struct Palette: View {
         } else { Text("Select a message").foregroundStyle(.secondary) }
     }
 
-    private func snippet(_ body: String) -> String {
-        for word in model.terms.prefix(8) {
-            if let hit = body.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) {
-                let start = body.index(hit.lowerBound, offsetBy: -14, limitedBy: body.startIndex) ?? body.startIndex
-                return (start == body.startIndex ? "" : "…") + String(body[start...].prefix(140))
-            }
-        }
-        return String(body.prefix(140))
-    }
-
     private func marked(_ value: String) -> Text {
         var result = AttributedString(value)
         for word in model.terms.prefix(8) {
@@ -266,7 +295,7 @@ struct Palette: View {
                 .foregroundStyle(.secondary).font(.caption)
             Spacer()
             if model.batch != nil {
-                Text("\(model.groups.count) \(model.grouped ? "threads" : "messages")").foregroundStyle(.secondary)
+                Text(model.grouped ? "\(model.results.threads) threads" : "\(model.results.messages) messages").foregroundStyle(.secondary)
                 Button("Replace…") { model.choose() }
                 Button("Clear mail") { model.clear() }
             }
