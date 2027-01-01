@@ -55,21 +55,13 @@ struct FileRequest: Sendable, Equatable {
     init?(_ text: String, contents: Bool) {
         let words = Self.words(text)
         guard !words.isEmpty else { return nil }
-        func key(_ word: String) -> String {
-            let word = word.hasPrefix("!") ? word.dropFirst() : word[...]
-            return word.contains(":") ? String(word.prefix { $0 != ":" }) : ""
-        }
-        /// `*.rs`, `!*.rs` and `!test/` pick files. Other stars and brackets may be text to find.
-        func picks(_ word: String) -> Bool {
-            Self.filters.contains(key(word)) || word.hasPrefix("*.") || word.hasPrefix("!*.") || (word.hasPrefix("!") && word.hasSuffix("/") && word.count > 2)
-        }
-        guard contents, !words.contains(where: { Self.contentFilters.contains(key($0)) }) else {
+        guard contents, !words.contains(where: Self.reads) else {
             query = text
             pattern = nil
             return
         }
-        query = words.filter(picks).joined(separator: " ")
-        let wanted = words.filter { !picks($0) }.joined(separator: " ")
+        query = words.filter(Self.picks).joined(separator: " ")
+        let wanted = words.filter { !Self.picks($0) }.joined(separator: " ")
         // Quotes around the whole text only group it. Any others are part of what to find.
         let inner = wanted.dropFirst().dropLast()
         let quoted = wanted.count > 1 && wanted.hasPrefix("\"") && wanted.hasSuffix("\"") && !inner.contains("\"")
@@ -78,8 +70,22 @@ struct FileRequest: Sendable, Equatable {
         pattern = sought
     }
 
+    /// The filter name of `name:value` or `!name:value`, else nothing.
+    static func key(_ word: String) -> String {
+        let word = word.hasPrefix("!") ? word.dropFirst() : word[...]
+        return word.contains(":") ? String(word.prefix { $0 != ":" }) : ""
+    }
+
+    /// `*.rs`, `!*.rs` and `!test/` pick files. Other stars and brackets may be text to find.
+    static func picks(_ word: String) -> Bool {
+        filters.contains(key(word)) || word.hasPrefix("*.") || word.hasPrefix("!*.") || (word.hasPrefix("!") && word.hasSuffix("/") && word.count > 2)
+    }
+
+    /// `grep:` and the like, which look inside files wherever they are typed.
+    static func reads(_ word: String) -> Bool { contentFilters.contains(key(word)) }
+
     /// Split on spaces outside double quotes, keeping the quotes.
-    private static func words(_ text: String) -> [String] {
+    static func words(_ text: String) -> [String] {
         var words: [String] = [], word = "", quoted = false
         for character in text {
             if character == "\"" { quoted.toggle() }
@@ -180,6 +186,10 @@ final class FileClient: @unchecked Sendable {
                 return try exchange(request)
             }
         }
+    }
+
+    func answer(_ request: FileRequest, budget: Int?) async throws -> FileReply {
+        try FileRequest.reply(await send(request.encoded(budget: budget)))
     }
 
     /// Stop the background indexer. The next request starts it again.

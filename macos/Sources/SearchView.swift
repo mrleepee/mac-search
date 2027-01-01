@@ -1,0 +1,411 @@
+import SwiftUI
+
+/// The search window: one box, one list, and a preview.
+struct SearchView: View {
+    @ObservedObject var model: SearchModel
+    @ObservedObject private var files: FileModel
+    @ObservedObject private var mail: MailModel
+    @FocusState private var focused: Bool
+    @State private var help = false
+
+    init(model: SearchModel) {
+        self.model = model
+        files = model.files
+        mail = model.mail
+    }
+
+    private var usesFiles: Bool { model.scope != .mail }
+    private var usesMail: Bool { model.scope == .all || model.scope == .mail }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            field
+            Divider()
+            sources
+            Divider()
+            if usesFiles, files.started, !files.fullDiskAccess {
+                access
+                Divider()
+            }
+            if let problem = model.problem, !model.rows.isEmpty {
+                Label(problem, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 6)
+                Divider()
+            }
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            footer
+        }
+        .frame(minWidth: 740, maxWidth: .infinity, minHeight: 540, maxHeight: .infinity)
+        .onAppear { focused = true }
+        .onChange(of: model.scope) { focused = true }
+    }
+
+    // MARK: The box
+
+    private var prompt: String {
+        switch model.scope {
+        case .all: "Search files and mail"
+        case .names: "Search files and folders by name"
+        case .contents: "Search inside files"
+        case .mail: "Search mail or try from:alex has:attachment"
+        }
+    }
+
+    private var field: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(prompt, text: $model.query)
+                .textFieldStyle(.plain).font(.title3).focused($focused)
+                .onSubmit { model.submit() }
+                .onKeyPress(.downArrow) { model.move(1); return .handled }
+                .onKeyPress(.upArrow) { model.move(-1); return .handled }
+            if !model.query.isEmpty {
+                Button("Clear search", systemImage: "xmark.circle.fill") { model.query = "" }
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+            }
+            Picker("Look in", selection: $model.scope) {
+                ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            Button("Search tips", systemImage: "questionmark.circle") { help.toggle() }
+                .labelStyle(.iconOnly).buttonStyle(.plain).popover(isPresented: $help) { tips }
+        }.padding(16)
+    }
+
+    private var tips: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Find anything").font(.headline)
+            Text("Type a few words, or quote a phrase. Names forgive small typos. Filters narrow it down.")
+            Text("Files").font(.subheadline.bold())
+            Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb\n'exact ^starts ends$ !without").font(.system(.body, design: .monospaced))
+            Text("Mail").font(.subheadline.bold())
+            Text("from:alex subject:\"lease renewal\"\nafter:2026-09-01 before:2026-10-01\nhas:attachment attachment:pdf").font(.system(.body, design: .monospaced))
+            Text("A file filter leaves mail out, and a mail filter leaves files out. Return opens the selected result.").foregroundStyle(.secondary)
+        }.textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(18).frame(width: 380)
+    }
+
+    // MARK: What is being searched
+
+    private var sources: some View {
+        HStack(spacing: 14) {
+            if usesFiles { fileSource }
+            if usesMail { mailSource }
+            Spacer(minLength: 0)
+            if model.scope == .mail, mail.batch != nil {
+                Toggle("Threads", isOn: $mail.grouped).toggleStyle(.checkbox)
+                Picker("Sort", selection: $mail.newest) {
+                    Text("Relevance").tag(false)
+                    Text("Newest").tag(true)
+                }.labelsHidden().frame(width: 112)
+            }
+        }.font(.callout).controlSize(.small).lineLimit(1).frame(minHeight: 22).padding(.horizontal, 14).padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var fileSource: some View {
+        if !files.started {
+            Label("Files are not indexed", systemImage: "folder").foregroundStyle(.secondary)
+            Button("Index this Mac") { model.startFiles() }
+        } else if let progress = files.progress ?? files.names.progress {
+            ProgressView().controlSize(.mini)
+            Text("Listing files").help(progress)
+        } else if files.inside.reply.unread > 0 {
+            Label("Files · \(files.inside.reply.unread) still to read", systemImage: "folder").foregroundStyle(.secondary)
+        } else {
+            Label("Files on this Mac", systemImage: "folder").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var mailSource: some View {
+        if let batch = mail.batch {
+            if mail.loading {
+                ProgressView(value: batch.progress).frame(width: 70)
+                Text("Reading mail \(batch.progress.formatted(.percent.precision(.fractionLength(0))))").monospacedDigit()
+            }
+            Label(mailSummary(batch), systemImage: "envelope").foregroundStyle(.secondary)
+            Menu("Mail") {
+                Button("Replace…") { mail.choose() }
+                Button("Clear mail") { mail.clear() }
+            }.fixedSize()
+        } else if mail.loading {
+            ProgressView().controlSize(.mini)
+            Text("Reading mail")
+        } else {
+            Label("No mail added", systemImage: "envelope").foregroundStyle(.secondary)
+            Button("Open exported mail…") { mail.choose() }
+        }
+    }
+
+    private func mailSummary(_ batch: MailImport) -> String {
+        var parts = [mail.demo ? "Sample mail" : "Mail imported \(batch.loaded.formatted(date: .omitted, time: .shortened))", "\(batch.count) messages"]
+        if batch.missing > 0 { parts.append("\(batch.missing) without text") }
+        if batch.skipped > 0 { parts.append("\(batch.skipped) skipped") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var access: some View {
+        HStack {
+            Label("Protected folders are left out until Mac Search has Full Disk Access.", systemImage: "lock.shield")
+            Spacer()
+            Button("Open Settings") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") { NSWorkspace.shared.open(url) }
+            }
+            Button("Check again") { model.restartFiles() }
+        }.font(.callout).controlSize(.small).padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
+    // MARK: Results
+
+    @ViewBuilder private var content: some View {
+        if !model.rows.isEmpty {
+            HSplitView {
+                results.frame(minWidth: 340, idealWidth: 380, maxWidth: 600)
+                preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+            }
+        } else if !model.searched, let note = model.plan.note {
+            ContentUnavailableView("These filters exclude each other", systemImage: "text.magnifyingglass", description: Text(note))
+        } else if let problem = model.problem {
+            ContentUnavailableView(problem, systemImage: "text.magnifyingglass")
+        } else if model.scope == .mail, mail.batch == nil, !mail.loading {
+            mailWelcome
+        } else if usesFiles, !files.started, !model.searched || mail.batch == nil || model.scope != .all {
+            welcome
+        } else if !model.searched {
+            ContentUnavailableView("Start typing", systemImage: "magnifyingglass", description: Text(hint))
+        } else if let progress = files.names.progress ?? files.inside.progress {
+            ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
+        } else if !model.finished {
+            ContentUnavailableView("No matches yet", systemImage: "magnifyingglass", description: Text("Still looking. Matches appear here when they are found."))
+        } else if usesFiles, files.inside.reply.partial || files.inside.reply.unread > 0 || files.names.reply.partial {
+            ContentUnavailableView("No matches in the files read", systemImage: "doc", description: Text("Not every file could be read in time. Add in: and a folder to search fewer files."))
+        } else {
+            ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try fewer words or remove a filter."))
+        }
+    }
+
+    private var hint: String {
+        switch model.scope {
+        case .all where mail.batch == nil: "Finds files by name and by the text inside them. Open exported mail to search that too."
+        case .all: "Finds files by name, text inside files, and mail, all at once."
+        case .names: "Finds files and folders anywhere on this Mac."
+        case .contents: "Finds text inside your files."
+        case .mail: "Finds messages in the mail you opened."
+        }
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "doc.text.magnifyingglass").font(.system(size: 42, weight: .light)).foregroundStyle(.tint)
+            Text(model.scope == .all ? "Search your files and mail" : "Search your files").font(.title.bold())
+            Text("Mac Search lists the files on this Mac and keeps the list current in the background.\nThe index stays on this Mac and can take several hundred megabytes.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3)
+            HStack {
+                Button("Index this Mac") { model.startFiles() }.buttonStyle(.borderedProminent)
+                if model.scope == .all, mail.batch == nil { Button("Try sample mail") { mail.load([]) } }
+            }.controlSize(.large)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var mailWelcome: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "envelope.open").font(.system(size: 42, weight: .light)).foregroundStyle(.tint)
+            Text("Search your mail").font(.title.bold())
+            Text("In Apple Mail, select a mailbox and choose Mailbox → Export Mailbox.\nOpen the exported .mbox here, or select individual .eml files.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3)
+            HStack {
+                Button("Open exported mail…") { mail.choose() }.buttonStyle(.borderedProminent)
+                Button("Try sample mail") { mail.load([]) }
+            }.controlSize(.large)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var results: some View {
+        ScrollViewReader { scroll in
+            List(selection: Binding(get: { model.selected }, set: { model.choose($0) })) {
+                ForEach(model.rows) { row in
+                    Line {
+                        switch row.item {
+                        case .file(let hit): line(hit).onDrag { NSItemProvider(object: hit.url as NSURL) }
+                        case .mail(let group): line(group)
+                        }
+                    }.tag(row.id)
+                }
+                if mail.results.shown < mail.results.messages {
+                    if model.scope == .mail {
+                        Text("Loading more…").font(.caption).foregroundStyle(.secondary).onAppear { mail.showMore() }
+                            .id(mail.results.shown)
+                    } else {
+                        Button("All \(mail.results.messages) matching messages…") { model.scope = .mail }.buttonStyle(.link).font(.callout)
+                    }
+                }
+            }
+            .listStyle(.sidebar).scrollContentBackground(.hidden)
+            .contextMenu(forSelectionType: String.self) { ids in
+                if let row = model.rows.first(where: { ids.contains($0.id) }) { actions(row) }
+            } primaryAction: { ids in
+                if let row = model.rows.first(where: { ids.contains($0.id) }) { model.open(row) }
+            }
+            .onChange(of: model.selected) { _, id in if let id { scroll.scrollTo(id) } }
+            .onAppear { if let id = model.selected { scroll.scrollTo(id) } }
+            .id(model.edition)
+        }
+    }
+
+    private func line(_ hit: FileHit) -> some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: hit.path)).resizable().frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                marked(hit.name).fontWeight(.medium)
+                if let line = hit.lines.first { marked(line.text.trimmingCharacters(in: .whitespaces)).font(.callout) }
+                Text(hit.folder).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
+            }.lineLimit(1)
+        }.padding(.vertical, 3)
+    }
+
+    @ViewBuilder private func line(_ group: ResultGroup) -> some View {
+        if let letter = group.letters.first {
+            HStack(spacing: 8) {
+                Image(systemName: "envelope.fill").font(.system(size: 17)).foregroundStyle(.tint).frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        marked(letter.subject).fontWeight(.medium)
+                        if group.letters.count > 1 {
+                            Text("\(group.letters.count)").font(.caption).foregroundStyle(.secondary)
+                                .padding(.horizontal, 5).background(.quaternary, in: Capsule()).help("\(group.letters.count) matching messages")
+                        }
+                        Spacer(minLength: 0)
+                        if !letter.attachments.isEmpty { Image(systemName: "paperclip").font(.caption).foregroundStyle(.secondary) }
+                    }
+                    marked(letter.snippet).font(.callout)
+                    HStack {
+                        marked(letter.senderName)
+                        Spacer(minLength: 4)
+                        if let date = letter.sent { Text(date.formatted(.dateTime.day().month(.abbreviated).year(.twoDigits))) }
+                    }.font(.caption).foregroundStyle(.secondary)
+                }.lineLimit(1)
+            }.padding(.vertical, 3)
+        }
+    }
+
+    @ViewBuilder private func actions(_ row: Row) -> some View {
+        switch row.item {
+        case .file(let hit):
+            Button("Open") { model.open(row) }
+            Button("Show in Finder") { model.reveal(hit) }
+            Button("Copy path") { model.copyPath(hit) }
+        case .mail:
+            Button("Open in Mail") { model.open(row) }
+        }
+    }
+
+    // MARK: Preview
+
+    @ViewBuilder private var preview: some View {
+        if let row = model.row {
+            ScrollView {
+                Group {
+                    switch row.item {
+                    case .file(let hit): about(hit, row)
+                    case .mail(let group):
+                        LazyVStack(alignment: .leading, spacing: 24) {
+                            ForEach(group.letters) { letter in
+                                if letter.id != group.letters.first?.id { Divider() }
+                                about(letter)
+                            }
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(18)
+            }.id(row.id)
+        } else {
+            Text("Select a result").foregroundStyle(.secondary)
+        }
+    }
+
+    private func about(_ hit: FileHit, _ row: Row) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: hit.path)).resizable().frame(width: 64, height: 64)
+            marked(hit.name).font(.title2.bold())
+            Text((hit.path as NSString).abbreviatingWithTildeInPath).foregroundStyle(.secondary)
+            HStack {
+                if !hit.isFolder, let size = hit.size { Text(size.formatted(.byteCount(style: .file))) }
+                if let date = hit.modified { Text("Modified \(date.formatted(date: .abbreviated, time: .shortened))") }
+            }.font(.caption).foregroundStyle(.secondary)
+            HStack { actions(row) }
+            if !hit.lines.isEmpty {
+                Divider()
+                ForEach(hit.lines, id: \.number) { line in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("\(line.number)").foregroundStyle(.secondary)
+                        marked(line.text)
+                    }.font(.system(.callout, design: .monospaced))
+                }
+            }
+        }
+    }
+
+    private func about(_ letter: Letter) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            marked(letter.subject).font(.title2.bold())
+            marked(letter.from).fontWeight(.medium)
+            if !letter.to.isEmpty { marked("To  " + letter.to).foregroundStyle(.secondary) }
+            HStack {
+                Label(letter.mailbox, systemImage: "tray")
+                Spacer()
+                if let sent = letter.sent { Text(sent.formatted(date: .abbreviated, time: .shortened)) }
+            }.font(.caption).foregroundStyle(.secondary)
+            if let url = letter.mailURL, !mail.demo {
+                Button("Open in Mail", systemImage: "arrow.up.forward.app") { mail.openMail(url) }
+            }
+            Divider()
+            if !letter.attachments.isEmpty {
+                Label(letter.attachments.joined(separator: ", "), systemImage: "paperclip").foregroundStyle(.secondary)
+            }
+            marked(letter.body.isEmpty ? "No message text available." : letter.preview).lineSpacing(4)
+            if letter.shortened { Text("Preview shortened").foregroundStyle(.secondary) }
+        }
+    }
+
+    private func marked(_ value: String) -> Text {
+        var result = AttributedString(value)
+        for word in (mail.terms.isEmpty ? model.plan.terms : mail.terms).prefix(8) {
+            if let found = Highlight.range(of: word, in: value), let range = Range(found, in: result) {
+                result[range].backgroundColor = Color.orange.opacity(0.32)
+            }
+        }
+        return Text(result)
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        HStack {
+            if let notice = model.notice {
+                Label(notice, systemImage: "exclamationmark.triangle").font(.caption).lineLimit(1)
+            } else if model.searched, let note = model.plan.note {
+                Label(note, systemImage: "info.circle").foregroundStyle(.secondary).font(.caption)
+            } else {
+                Label("Files and mail stay on this Mac", systemImage: "lock").foregroundStyle(.secondary).font(.caption)
+            }
+            Spacer()
+            if !model.rows.isEmpty { Text(count).foregroundStyle(.secondary) }
+            Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        }.controlSize(.small).padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    private var count: String {
+        func counted(_ count: Int, _ one: String, more: Bool) -> String { "\(count)\(more ? "+" : "") \(one)\(count == 1 && !more ? "" : "s")" }
+        var parts: [String] = []
+        let found = model.rows.count { if case .file = $0.item { true } else { false } }
+        let more = [files.names.reply, files.inside.reply].contains { $0.hits.count == FileRequest.limit || ($0.partial && !$0.hits.isEmpty) }
+        if found > 0 { parts.append(counted(found, "file", more: more)) }
+        if mail.results.messages > 0 {
+            parts.append(mail.grouped || model.scope == .all ? counted(mail.results.threads, "conversation", more: false) : counted(mail.results.messages, "message", more: false))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A row of the list, built when it comes into view. Without a view of their own, all rows are built for every change, icons too.
+private struct Line<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { HStack(spacing: 0) { content() } }
+}
