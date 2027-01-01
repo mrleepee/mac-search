@@ -6,8 +6,8 @@ The command and Rust crate are still named `fsearch`.
 
 ## Native menu-bar app
 
-Run `./macos/build.sh --open` on Apple Silicon with Swift 6 and Rust. Search
-files by name or contents in its window or from the menu bar, or switch to **Mail** to search an Apple Mail export. The
+Run `./macos/build.sh --open` on Apple Silicon with Swift 6 and Rust. One
+box searches file names, text inside files and an Apple Mail export together. The
 [app guide](macos/README.md) covers setup, search syntax, privacy and limits.
 
 The [agent isolation pilot](docs/agent-pilot.md) is a separate Rust library
