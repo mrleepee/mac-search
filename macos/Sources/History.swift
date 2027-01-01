@@ -57,6 +57,8 @@ struct DocumentName: Sendable, Equatable {
             if before >= 0, last.apart, last.text.count <= 2, !last.text.hasPrefix("0"), number(before + 1) != nil, last.bracketed || number(before) == nil { parts.removeLast() }
             else if take(last.text, anywhere: true) {
                 parts.removeLast()
+                // `part copy` is about a part.
+                guard Self.telling[last.text.lowercased()] != nil else { continue }
                 // `not final`, `to be signed`
                 if let word = parts.last?.text.lowercased(), Self.negating.contains(word) {
                     marks.insert(.draft)
@@ -101,7 +103,12 @@ struct DocumentName: Sendable, Equatable {
                 // Accents are stored in more than one way.
                 let whole = String(character).precomposedStringWithCanonicalMapping, apart = String(character).decomposedStringWithCanonicalMapping
                 if character.isASCII, !character.isLetter, !character.isNumber { out += "\\" + whole }
-                else { out += Array(whole.utf8) == Array(apart.utf8) ? whole : "(?:\(whole)|\(apart))" }
+                else if Array(whole.utf8) == Array(apart.utf8) { out += whole }
+                else {
+                    // `Café` is often typed as `Cafe`.
+                    let plain = whole.folded
+                    out += "(?:\(whole)|\(apart)" + (plain.allSatisfy { $0.isASCII && $0.isLetter } ? "|\(plain))" : ")")
+                }
             }
         }.joined(separator: Self.between)
     }
@@ -292,6 +299,8 @@ struct DocumentHistory: Sendable {
     var maybe: [Maybe] = []
     /// Files with the same name and other contents.
     var others = 0
+    /// Names of files with a similar name that could not be opened, such as those only in iCloud.
+    var unopened: [String] = []
     /// What was not looked at.
     var gaps: [String] = []
     /// Worked out once, because there may be hundreds of copies.
@@ -299,7 +308,7 @@ struct DocumentHistory: Sendable {
     /// Everything that can be dated, oldest first.
     private(set) var events: [Event] = []
 
-    /// Call again after a change to `maybe`.
+    /// Call again after a change to `maybe` or `unopened`.
     mutating func settle() {
         verdict = judged()
         events = dated()
@@ -362,7 +371,8 @@ struct DocumentHistory: Sendable {
     /// Which version is final, as far as names, dates and mail tell. Signs that disagree are laid out, not weighed.
     private func judged() -> Verdict {
         guard versions.count > 1 else {
-            return maybe.isEmpty ? .same : .unclear([maybe.count == 1 ? "One more document may be a version of it. See below." : "\(maybe.count) more documents may be versions of it. See below."])
+            if maybe.isEmpty { return unopened.isEmpty ? .same : .unclear(["A file with a similar name could not be opened: \(unopened[0])."]) }
+            return .unclear([maybe.count == 1 ? "One more document may be a version of it. See below." : "\(maybe.count) more documents may be versions of it. See below."])
         }
         func day(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .omitted) }
         func told(_ version: Version) -> Set<DocumentName.Mark> {
@@ -384,7 +394,8 @@ struct DocumentHistory: Sendable {
         }
         let leaders = highest(Array(versions.indices))
         if let word, let last = pool.last {
-            let best = highest(pool), pick = best.count == 1 ? best[0] : last
+            // Numbers decide only when each has one.
+            let best = pool.allSatisfy { numbers[$0] != nil } ? highest(pool) : [], pick = best.count == 1 ? best[0] : last
             if pool.count > 1, best.count != 1 {
                 guard let late = versions[last].since, let early = versions[pool[pool.count - 2]].since, early < late else {
                     return .unclear(["\(pool.count) versions say \(word) in their names, and neither numbers nor dates tell them apart."])
@@ -406,7 +417,7 @@ struct DocumentHistory: Sendable {
             return .unclear(signs.map { "\(versions[first].label) \($0.text)." } + ["Its name also says that it is \(mark)."])
         }
         // Something that could not be compared may still be the one that was signed, or a later one.
-        for other in maybe.map(\.version) {
+        for other in maybe.map(\.version) + unopened.map({ Version(copies: [Copy(path: $0, created: nil, modified: nil)]) }) {
             let its = told(other), name = other.names.first ?? ""
             let more = its.contains(.signed) && !marks[first].contains(.signed) ? "says signed in its name"
                 : its.contains(.final) && marks[first].isDisjoint(with: [.final, .signed]) ? "says final in its name"
@@ -507,6 +518,7 @@ struct DocumentTracer: Sendable {
         var ties: [Fingerprint: Tie] = [:]
         var away = 0, closed = 0, long = 0, bytes = 0
         var large = Set<String>()
+        var unopened: [String] = []
         var cut = false, mailChanged = false
         var problem: String?
     }
@@ -624,6 +636,7 @@ struct DocumentTracer: Sendable {
             else if let shared, shared >= Self.alike { history.maybe.append(.init(version: version(print), shared: shared)) }
         }
         history.maybe.sort { ($0.version.since ?? .distantPast, $0.id) > ($1.version.since ?? .distantPast, $1.id) }
+        history.unopened = found.unopened.sorted()
         history.settle()
         func counted(_ count: Int, _ one: String, _ more: String) { if count > 0 { history.gaps.append("\(count) \(count == 1 ? one : more)") } }
         if let problem = found.problem { history.gaps.append(problem) }
@@ -674,11 +687,14 @@ struct DocumentTracer: Sendable {
                 // Opening it could download it.
                 if DocumentStore.isAway(path) {
                     found.away += 1
+                    if tie == .name { found.unopened.append((path as NSString).lastPathComponent) }
                     continue
                 }
                 switch Self.open(path) {
                 case .gone: continue
-                case .closed: found.closed += 1
+                case .closed:
+                    found.closed += 1
+                    if tie == .name { found.unopened.append((path as NSString).lastPathComponent) }
                 case .read(let copy, let print, let size): found.copies[path] = (copy, print, size)
                 }
             }

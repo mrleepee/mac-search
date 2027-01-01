@@ -88,6 +88,12 @@ import PDFKit
         try check(unclear(beside([("a v1.pdf", 1), ("a v2.pdf", 2)], ("a signed.pdf", 1)), "a signed.pdf says signed"), "a signed scan is not passed over")
         try check(unclear(beside([("a v1.pdf", 1), ("a v2.pdf", 2)], ("a.pdf", 3)), "a.pdf is newer"), "nor a newer one")
         try check(unclear(beside([("a.pdf", 1)], ("a signed.pdf", 2)), "may be a version"), "nor beside a single version")
+        var hidden = DocumentHistory(versions: [version("a v1.pdf", 1), version("a v2.pdf", 2)], asked: 0)
+        hidden.unopened = ["a signed.pdf"]
+        hidden.settle()
+        try check(unclear(hidden.verdict, "a signed.pdf says signed"), "nor one that is only in iCloud")
+        try check(picks([("a signed v2.pdf", 3), ("a signed.pdf", 3)]) == nil, "a number on only one of them")
+        try check(family("Spare part copy.pdf") == "spare part" && DocumentName("Spare part copy.pdf").marks.isEmpty, "a part that is no mark")
         if case .likely(1, _) = beside([("a v1.pdf", 1), ("a v2.pdf", 2)], ("a.pdf", 1)) { checks += 1 } else { throw Failed(label: "an older one does not matter") }
         func carried(_ date: Double) -> DocumentHistory.Sending {
             .init(letter: Letter(id: 1, messageID: "", sent: Date(timeIntervalSince1970: 1_700_000_000 + date * 86400), from: "a", to: "b", subject: "", body: "", account: "", mailbox: "", attachments: []), name: "a v1.pdf", index: 0)
@@ -127,8 +133,9 @@ import PDFKit
         // Names with the version in the middle, and in other letters. Links are not copies.
         let order = "We order forty chairs and ten tables for the hall, to be delivered to the back door before the first of May at the price agreed."
         for name in ["Order_%_Acme.txt", "Договор % аренды.txt", "Café % menu.txt"] {
+            let second = name.replacingOccurrences(of: "é", with: "e")
             try save(Data((name + order).utf8), "Docs/" + name.replacingOccurrences(of: "%", with: "v1"), 4)
-            try save(Data((name + order + " Cushions are included.").utf8), "Docs/" + name.replacingOccurrences(of: "%", with: "v2"), 5)
+            try save(Data((name + order + " Cushions are included.").utf8), "Docs/" + second.replacingOccurrences(of: "%", with: "v2"), 5)
         }
         try FileManager.default.createSymbolicLink(at: home.appendingPathComponent("link.txt"), withDestinationURL: home.appendingPathComponent("Docs/garden.txt"))
 
