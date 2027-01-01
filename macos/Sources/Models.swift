@@ -316,6 +316,9 @@ final class SearchModel: ObservableObject {
     @Published var scope = Scope.all { didSet { if scope != oldValue { ask() } } }
     @Published private(set) var rows: [Row] = []
     @Published private(set) var selected: String?
+    /// Changes with the first row. The list is then made anew, because AppKit warns, and says it
+    /// will one day stop the app, when many rows are put in above one that stays.
+    private(set) var edition = 0
     /// What went wrong with an action on a result. The results stay.
     @Published private(set) var notice: String?
     private(set) var plan = SearchPlan("", scope: .all)
@@ -362,8 +365,10 @@ final class SearchModel: ObservableObject {
 
     private func refresh() {
         guard !asking else { return }
-        rows = Ranking.rows(names: files.names.reply.hits, inside: files.inside.reply.hits, mail: mail.results.groups,
-                            terms: plan.terms, merged: scope == .all)
+        let found = Ranking.rows(names: files.names.reply.hits, inside: files.inside.reply.hits, mail: mail.results.groups,
+                                 terms: plan.terms, merged: scope == .all)
+        if found.first?.id != rows.first?.id { edition += 1 }
+        rows = found
         if !pinned || !rows.contains(where: { $0.id == selected }) { selected = rows.first?.id }
         if quick, !rows.isEmpty { pinned = true }
         // After a longer wait, a file opening would be a surprise.

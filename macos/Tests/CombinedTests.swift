@@ -87,6 +87,15 @@ import Foundation
         check(words.quality("StudioLease2026.pdf") == 1 && words.quality("leases") == 0.75 && words.quality("release") == 0.35 && words.quality("x") == 0, "how whole a word is")
         check(Ranking.Words(["resume"]).quality("Résumé.pdf") == 1, "accents")
         check(Ranking.Words(["lease", "studio"]).quality("studio lease") == 0.85 && Ranking.Words(["lease", "studio"]).quality("lease") == 0, "every word, any order")
+
+        // What is marked.
+        func marked(_ word: String, _ text: String) -> Int? {
+            Highlight.range(of: word, in: text).map { text.distance(from: text.startIndex, to: $0.lowerBound) }
+        }
+        check(marked("in", "contains a clause in March") == 18, "a whole word before part of one")
+        check(marked("in", "contains include") == 9 && marked("in", "contains") == 5, "then a word start, then any letters")
+        check(marked("resume", "My Résumé") == 3 && marked("break clause", "A Break Clause.") == 2, "accents, capitals and phrases")
+        check(marked("(in", "main (in)") == 5 && marked("in", "") == nil && marked("", "in") == nil && marked("x", "in") == nil, "signs, and nothing to mark")
         print("Passed \(checks) combined checks")
     }
 }

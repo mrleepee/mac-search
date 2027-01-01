@@ -158,9 +158,11 @@ struct SearchView: View {
     @ViewBuilder private var content: some View {
         if !model.rows.isEmpty {
             HSplitView {
-                results.frame(minWidth: 280, idealWidth: 380, maxWidth: 600)
+                results.frame(minWidth: 340, idealWidth: 380, maxWidth: 600)
                 preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
             }
+        } else if !model.searched, let note = model.plan.note {
+            ContentUnavailableView("These filters exclude each other", systemImage: "text.magnifyingglass", description: Text(note))
         } else if let problem = model.problem {
             ContentUnavailableView(problem, systemImage: "text.magnifyingglass")
         } else if model.scope == .mail, mail.batch == nil, !mail.loading {
@@ -239,6 +241,8 @@ struct SearchView: View {
                 if let row = model.rows.first(where: { ids.contains($0.id) }) { model.open(row) }
             }
             .onChange(of: model.selected) { _, id in if let id { scroll.scrollTo(id) } }
+            .onAppear { if let id = model.selected { scroll.scrollTo(id) } }
+            .id(model.edition)
         }
     }
 
@@ -359,7 +363,7 @@ struct SearchView: View {
     private func marked(_ value: String) -> Text {
         var result = AttributedString(value)
         for word in (mail.terms.isEmpty ? model.plan.terms : mail.terms).prefix(8) {
-            if let range = result.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) {
+            if let found = Highlight.range(of: word, in: value), let range = Range(found, in: result) {
                 result[range].backgroundColor = Color.orange.opacity(0.32)
             }
         }

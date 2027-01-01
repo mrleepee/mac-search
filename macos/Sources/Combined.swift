@@ -216,3 +216,23 @@ enum Ranking {
         }
     }
 }
+
+/// Picks the place to mark in a text for a word that was typed.
+enum Highlight {
+    /// The first place where the word stands whole, else the first where it starts a word, else the first of all.
+    static func range(of word: String, in text: String) -> Range<String.Index>? {
+        guard let first = word.first, let last = word.last else { return nil }
+        func inWord(_ character: Character) -> Bool { character.isLetter || character.isNumber }
+        var start: Range<String.Index>?, any: Range<String.Index>?
+        var from = text.startIndex
+        while let found = text.range(of: word, options: [.caseInsensitive, .diacriticInsensitive], range: from..<text.endIndex), !found.isEmpty {
+            let starts = found.lowerBound == text.startIndex || !inWord(first) || !inWord(text[text.index(before: found.lowerBound)])
+            let ends = found.upperBound == text.endIndex || !inWord(last) || !inWord(text[found.upperBound])
+            if starts && ends { return found }
+            if starts, start == nil { start = found }
+            if any == nil { any = found }
+            from = text.index(after: found.lowerBound)
+        }
+        return start ?? any
+    }
+}
