@@ -52,7 +52,7 @@ struct SearchView: View {
 
     private var prompt: String {
         switch model.scope {
-        case .all: "Search files and mail"
+        case .all: "Search files and mail, or ask a question"
         case .names: "Search files and folders by name"
         case .contents: "Search inside files"
         case .mail: "Search mail or try from:alex has:attachment"
@@ -71,6 +71,8 @@ struct SearchView: View {
                 Button("Clear search", systemImage: "xmark.circle.fill") { model.query = "" }
                     .labelStyle(.iconOnly).buttonStyle(.plain)
             }
+            Button("Ask") { model.answer() }.keyboardShortcut(.return, modifiers: .command)
+                .disabled(Question(model.query) == nil).help("Answer this from your files and mail, on this Mac (⌘Return)")
             Picker("Look in", selection: $model.scope) {
                 ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().fixedSize()
@@ -83,6 +85,9 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Find anything").font(.headline)
             Text("Type a few words, or quote a phrase. Names forgive small typos. Filters narrow it down.")
+            Text("Ask").font(.subheadline.bold())
+            Text("What notice period does the lease need?").font(.system(.body, design: .monospaced))
+            Text("End with a question mark and press Return. A model on this Mac answers, and the sources are listed below.").foregroundStyle(.secondary)
             Text("Files").font(.subheadline.bold())
             Text("invoice ext:pdf\nreport in:~/Documents mtime:<7d\ntype:image size:>5mb\n'exact ^starts ends$ !without").font(.system(.body, design: .monospaced))
             Text("Mail").font(.subheadline.bold())
@@ -211,11 +216,14 @@ struct SearchView: View {
     // MARK: Results
 
     @ViewBuilder private var content: some View {
-        if !model.rows.isEmpty {
-            HSplitView {
-                results.frame(minWidth: 340, idealWidth: 380, maxWidth: 600)
-                preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+        if let reply = model.reply {
+            VStack(spacing: 0) {
+                answered(reply)
+                Divider()
+                if model.rows.isEmpty { Spacer(minLength: 0) } else { split }
             }
+        } else if !model.rows.isEmpty {
+            split
         } else if !model.searched, let note = model.plan.note {
             ContentUnavailableView("These filters exclude each other", systemImage: "text.magnifyingglass", description: Text(note))
         } else if let problem = model.problem {
@@ -226,6 +234,8 @@ struct SearchView: View {
             welcome
         } else if !model.searched {
             ContentUnavailableView("Start typing", systemImage: "magnifyingglass", description: Text(hint))
+        } else if Question.asks(model.query) {
+            ContentUnavailableView("Press Return to ask", systemImage: "questionmark.bubble", description: Text("A model on this Mac answers from your files and mail."))
         } else if let progress = files.names.progress ?? files.inside.progress {
             ProgressView { Text("Listing the files on this Mac…"); Text(progress).font(.caption).foregroundStyle(.secondary) }
         } else if !model.finished {
@@ -237,6 +247,41 @@ struct SearchView: View {
         } else {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try fewer words or remove a filter."))
         }
+    }
+
+    private var split: some View {
+        HSplitView {
+            results.frame(minWidth: 340, idealWidth: 380, maxWidth: 600)
+            preview.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+        }
+    }
+
+    private func answered(_ reply: AnswerState) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                switch reply {
+                case .working(let step):
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        switch step {
+                        case .looking: Text("Looking through your files and mail…")
+                        case .reading(let count): Text("Reading \(count) \(count == 1 ? "source" : "sources")…")
+                        }
+                    }.foregroundStyle(.secondary)
+                case .failed(let problem):
+                    Label(problem, systemImage: "exclamationmark.circle")
+                case .done(let answer, let unsearched):
+                    Text(answer.text ?? "I can’t find the answer in what was searched.").font(.title3).textSelection(.enabled)
+                    if let caution = answer.caution { Label(caution, systemImage: "exclamationmark.triangle").font(.callout) }
+                    Group {
+                        if answer.text != nil { Text("Written by \(answer.model) on this Mac. The words it rests on are in the sources below.") }
+                        else if !answer.sources.isEmpty { Text("The closest matches are below.") }
+                        if !unsearched.isEmpty { Text("Not searched: " + unsearched.joined(separator: ", ") + ".") }
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
+            }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            Button("Close answer", systemImage: "xmark") { model.dismiss() }.labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+        }.padding(.horizontal, 16).padding(.vertical, 12)
     }
 
     private var hint: String {
@@ -286,7 +331,7 @@ struct SearchView: View {
                         }
                     }.tag(row.id)
                 }
-                if mail.results.shown < mail.results.messages {
+                if model.reply == nil, mail.results.shown < mail.results.messages {
                     if model.scope == .mail {
                         Text("Loading more…").font(.caption).foregroundStyle(.secondary).onAppear { mail.showMore() }
                             .id(mail.results.shown)
@@ -315,7 +360,7 @@ struct SearchView: View {
 
     /// The text from just before the first match, so that a narrow row still shows it.
     private func near(_ text: String) -> String {
-        guard let found = ([model.plan.terms.joined(separator: " ")] + model.plan.terms).lazy.compactMap({ Highlight.range(of: $0, in: text) }).first,
+        guard let found = (model.marks ?? [model.plan.terms.joined(separator: " ")] + model.plan.terms).lazy.compactMap({ Highlight.range(of: $0, in: text) }).first,
               text.distance(from: text.startIndex, to: found.lowerBound) > 12 else { return text }
         let early = text.index(found.lowerBound, offsetBy: -12)
         let start = text[early..<found.lowerBound].firstIndex(of: " ").map { text.index(after: $0) } ?? found.lowerBound
@@ -444,7 +489,7 @@ struct SearchView: View {
 
     private func marked(_ value: String) -> Text {
         var result = AttributedString(value)
-        for word in (mail.terms.isEmpty ? model.plan.terms : mail.terms).prefix(8) {
+        for word in (model.marks ?? (mail.terms.isEmpty ? model.plan.terms : mail.terms)).prefix(12) {
             if let found = Highlight.range(of: word, in: value), let range = Range(found, in: result) {
                 result[range].backgroundColor = Color.orange.opacity(0.32)
             }
@@ -458,6 +503,8 @@ struct SearchView: View {
         HStack {
             if let notice = model.notice {
                 Label(notice, systemImage: "exclamationmark.triangle").font(.caption).lineLimit(1)
+            } else if model.reply == nil, Question.asks(model.query) {
+                Label("Press Return to ask this question", systemImage: "questionmark.bubble").foregroundStyle(.secondary).font(.caption)
             } else if model.searched, let note = model.plan.note {
                 Label(note, systemImage: "info.circle").foregroundStyle(.secondary).font(.caption)
             } else {
@@ -470,6 +517,8 @@ struct SearchView: View {
     }
 
     private var count: String {
+        if case .done(let answer, _)? = model.reply, answer.text == nil { return "\(model.rows.count) close \(model.rows.count == 1 ? "match" : "matches")" }
+        if model.reply != nil { return "\(model.rows.count) \(model.rows.count == 1 ? "source" : "sources")" }
         func counted(_ count: Int, _ one: String, more: Bool) -> String { "\(count)\(more ? "+" : "") \(one)\(count == 1 && !more ? "" : "s")" }
         var parts: [String] = []
         let found = model.rows.count { if case .file = $0.item { true } else { false } }

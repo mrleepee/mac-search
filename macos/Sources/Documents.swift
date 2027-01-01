@@ -399,6 +399,43 @@ actor DocumentStore {
         return lines
     }
 
+    /// Pages that hold any of the terms, best first, and pages of documents that are named after one.
+    func candidates(_ terms: [Question.Term], home: String) throws -> Found {
+        try Task.checkCancellation()
+        var found = Found(), rows: [(row: Int64, text: String)] = [], seen = Set<Int64>()
+        func expression(_ term: Question.Term) -> String { term.whole ? "(\"\(term.stem)\" OR \"\(term.plural)\")" : "\"\(term.stem)\"*" }
+        for term in terms {
+            try Task.checkCancellation()
+            var count = 0
+            try database.run("SELECT count(*) FROM pages WHERE pages MATCH ?", .text(expression(term))) { count = Int($0.int(0)) }
+            found.counts.append(count)
+        }
+        try database.run("SELECT count(*) FROM pages_docsize") { found.total = Int($0.int(0)) }
+        let any = terms.map(expression).joined(separator: " OR ")
+        try database.run("SELECT rowid, text FROM pages WHERE pages MATCH ? ORDER BY rank LIMIT 60", .text(any)) { rows.append(($0.int(0), $0.text(1))) }
+        var named: [Int64] = []
+        for term in terms where !term.whole && !term.suggested {
+            try database.run("SELECT id FROM documents WHERE substr(path, ?) LIKE ? ORDER BY modified DESC LIMIT 5",
+                             .int(Int64(home.unicodeScalars.count + 1)), .text("%" + term.stem + "%")) { if !named.contains($0.int(0)) { named.append($0.int(0)) } }
+        }
+        for id in named.prefix(6) {
+            try Task.checkCancellation()
+            // Names and dates stand on the first page.
+            try database.run("SELECT rowid, text FROM pages WHERE rowid = ?", .int(id * Self.span + 1)) { rows.append(($0.int(0), $0.text(1))) }
+            try database.run("SELECT rowid, text FROM pages WHERE pages MATCH ? AND rowid BETWEEN ? AND ? ORDER BY rank LIMIT 3",
+                             .text(any), .int(id * Self.span), .int((id + 1) * Self.span - 1)) { rows.append(($0.int(0), $0.text(1))) }
+        }
+        for (row, text) in rows where seen.insert(row).inserted {
+            var hit: FileHit?
+            try database.run("SELECT path, size, modified FROM documents WHERE id = ?", .int(row / Self.span)) {
+                hit = FileHit(path: $0.text(0), isFolder: false, size: $0.int(1), modified: $0.int(2) > 0 ? Date(timeIntervalSince1970: Double($0.int(2))) : nil)
+            }
+            guard let hit, !Self.isGone(hit.path) else { continue }
+            found.candidates.append(Candidate(origin: .file(hit), page: Int(row % Self.span), text: Self.unspaced(text)))
+        }
+        return found
+    }
+
     /// Where `folded` holds the words of `pattern` in order, whatever is between them.
     static func place(_ pattern: String, in folded: String) -> Range<String.Index>? {
         let words = spaced(tidy(pattern)).folded.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
@@ -446,6 +483,8 @@ actor DocumentLibrary {
     private var store: DocumentStore?
     /// A second connection, so that a search never waits for a page to be saved.
     private var finder: DocumentStore?
+    /// A third, because looking for answers takes longer than a search.
+    private var asked: DocumentStore?
     private var worker: Task<Void, Never>?
     private var hurried = false
     private var status = DocumentStatus()
@@ -499,7 +538,7 @@ actor DocumentLibrary {
 
     private func connect() throws {
         let store = try DocumentStore(file)
-        (self.store, finder) = (store, try DocumentStore(file))
+        (self.store, finder, asked) = (store, try DocumentStore(file), try DocumentStore(file))
     }
 
     /// Recognise the waiting scans now.
@@ -523,7 +562,7 @@ actor DocumentLibrary {
         let ending = Task {
             await earlier?.value
             await worker?.value
-            (store, finder, hurried) = (nil, nil, false)
+            (store, finder, asked, hurried) = (nil, nil, nil, false)
             guard forgetting else { return }
             DocumentStore.remove(file)
             status = DocumentStatus()
@@ -716,6 +755,14 @@ actor DocumentLibrary {
             nap?.cancel()
             throw failure
         }
+    }
+
+    /// Pages that may answer a question. None while this is turned off.
+    func candidates(_ terms: [Question.Term]) async throws -> Found {
+        guard status.on else { return Found() }
+        guard let asked else { throw DocumentFailure(status.error ?? "The document index is not open.") }
+        wake()
+        return try await asked.candidates(terms, home: home)
     }
 
     private func look(_ request: FileRequest) async throws -> FileReply {

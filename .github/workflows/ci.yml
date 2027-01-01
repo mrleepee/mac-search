@@ -17,6 +17,7 @@ jobs:
       - run: ./macos/build.sh
       - run: target/mail/FileTests target/release/fsearch
       - run: target/mail/DocumentTests target/mail/DocumentReader target/release/fsearch
+      - run: target/mail/AnswerTests target/release/fsearch
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
