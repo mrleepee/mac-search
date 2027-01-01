@@ -112,7 +112,7 @@ References convey no authority by themselves. If a title is hidden, an approved 
 
 ## 5. Delivery plan
 
-Phase 0 is implemented locally. Verification against the locked dependencies remains open. The remaining phases are proposed. Run the acceptance tests for each capability before enabling it. Use synthetic files until the isolation checks pass.
+Phase 0 is committed. Verification against the locked dependencies remains open. The native Mail preview and the Phase 1 isolation pilot are available for synthetic testing. Later phases are proposed. Run the acceptance tests for each capability before enabling it. Use synthetic files until the isolation checks pass.
 
 ### Phase 0 — Establish a reliable baseline · R10
 
@@ -127,6 +127,8 @@ The fixes include nine new regression tests. An isolated Apple Silicon build pas
 
 ### Priority integration after Phase 0 — Apple Mail
 
+The [native preview](../macos/README.md) searches selected exports in memory. Live mailbox sync and message sharing remain deferred.
+
 **Personal search comes first.** Provide a fast, local, read-only search palette in the native menu-bar app. Begin with an opt-in, owner-only Mail source. Keep message data separate from file search, MCP, agent history and recent files. Agents receive no Mail access by default. Personal search can start before agent permissions are complete.
 
 - Prototype with synthetic messages, then verify the import approach against a mailbox the owner explicitly selects. Prefer a supported read-only source. Avoid depending on undocumented Mail database layouts. Never write to the Mail store or fetch remote content during indexing.
@@ -136,6 +138,8 @@ The fixes include nine new regression tests. An isolated Apple Silicon build pas
 - Only after the agent approval tests pass may the owner opt into sharing Mail results. Review headers, selected text, full messages and individual attachments separately. A message approval never includes its thread, unselected quoted history or attachments. Show quoted text and recipients explicitly in the exact outgoing preview.
 
 ### Phase 1 — Isolate sessions and roots · R1, R2, R8
+
+The [isolated Rust pilot](agent-pilot.md) supports owner-assigned sockets, scoped filenames, refresh and revocation. It keeps a separate name catalogue while the personal engine lacks scoped crawling and replay. Launcher integration, event-driven indexing and MCP enforcement remain open.
 
 Start deny-by-default. Enrol two synthetic projects and assign one agent to each. Keep private review disabled until the owner interface exists.
 

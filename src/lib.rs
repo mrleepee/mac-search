@@ -3,6 +3,7 @@
 //! files. `Engine` runs it all in-process; the `fsearch` binary wraps one in
 //! a daemon with a JSON-lines socket.
 
+pub mod agent;
 pub mod alloc;
 pub mod content;
 mod engine;
