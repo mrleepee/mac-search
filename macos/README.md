@@ -12,12 +12,14 @@ Click the magnifying glass in the menu bar and choose **Try sample mail**. Try `
 
 ## Choose your own mail
 
-1. In Apple Mail, select a small mailbox and choose **Mailbox → Export Mailbox**. Save the export in a private local folder outside workspaces available to agents. The exported files remain on disk and are subject to existing filesystem permissions and other indexers.
-2. In Mac Search, choose **Open exported mail** or **Replace**. Select the exported .mbox package, a standard .mbox file or individual .eml messages. Multi-selection is supported. Each selection replaces all prior messages.
+1. In Apple Mail, select a mailbox of any size and choose **Mailbox → Export Mailbox**. Save the export in a private local folder outside workspaces available to agents. The exported files remain on disk and are subject to existing filesystem permissions and other indexers.
+2. In Mac Search, choose **Open exported mail** or **Replace**. Select the exported .mbox package, a standard .mbox file or individual .eml messages. Multi-selection is supported. Each selection replaces all prior messages. You can search while a large export is still being read, and the results fill in.
 3. Use **Open in Mail** on a message with a Message-ID to ask Apple Mail to locate the original. This depends on the message still being available in Mail. The preview does not read Mail’s private database.
-4. **Clear mail** removes the selection from the app. Quit to end the process. Delete exports separately when finished. The app writes no message database, query history or search logs and provides no network or agent interface.
+4. **Clear mail** removes the selection from the app. Quit to end the process. Keep the export where it is while you search, because message text is read from it when shown. Delete exports separately when finished. The app writes no message database, query history or search logs and provides no network or agent interface.
 
 ## Search
+
+Results update on every keystroke. A filter that is still being typed, such as `after:2026-0`, is ignored until it is complete.
 
 | Example | Behaviour |
 |---|---|
@@ -31,6 +33,6 @@ Bare words search subjects, senders, recipients, filenames and body text. Quoted
 
 ## Limits
 
-This is a snapshot. Re-export and replace to see changes. Maximum selection size is 64 MiB or 25,000 messages. Messages over 12 MiB are skipped. The text-only parser handles common MIME formats, UTF-8, encoded headers and basic HTML. Unusual encodings, malformed exports and encrypted bodies may be incomplete. Header-derived account labels can differ from Mail’s account names. The preview displays up to 12,000 characters per message. Search uses a normalised in-memory copy of the text.
+This is a snapshot. Re-export and replace to see changes. There is no limit on the size of the selection. Searchable text is held in memory, so memory use follows the amount of text and not the size of attachments. Only the first 64 MiB of a message is read. If the export is moved or changed while open, choose it again. The text-only parser handles common MIME formats, UTF-8, encoded headers and basic HTML. Unusual encodings, malformed exports and encrypted bodies may be incomplete. Header-derived account labels can differ from Mail’s account names. The preview displays up to 12,000 characters per message. Search uses a normalised in-memory copy of the text. Run `target/mail/MailTests --bench 700` to time a generated 700 MiB mailbox.
 
 Only synthetic data has been tested. Live sync, automatic mailbox discovery, attachment contents, agent sharing and approval controls are outside this preview.

@@ -6,7 +6,7 @@ app="$output/Mac Search.app"
 mkdir -p "$output" "$app/Contents/MacOS"
 swift_command() {
     xcrun swiftc -swift-version 6 -target arm64-apple-macosx14.0 -module-cache-path "$output/modules" \
-        -parse-as-library -warnings-as-errors -O macos/Sources/{MIME,MailImport,MailSearch,Demo}.swift "$@"
+        -parse-as-library -warnings-as-errors -O macos/Sources/{Text,MIME,MailImport,MailSearch,Demo}.swift "$@"
 }
 swift_command macos/Tests/MailTests.swift -o "$output/MailTests"
 "$output/MailTests"
