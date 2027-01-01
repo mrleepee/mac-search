@@ -6,7 +6,7 @@ struct DocumentName: Sendable, Equatable {
     enum Mark: Sendable { case draft, old, final, signed }
 
     /// The name without extension, version, copy number and the like. Empty when nothing is left.
-    private(set) var words: [String]
+    private(set) var words: [String] = []
     private(set) var version: [Int]?
     private(set) var marks: Set<Mark> = []
     let kind: String
@@ -480,18 +480,17 @@ struct DocumentTracer: Sendable {
         guard let first else { throw DocumentFailure("This document could not be read.") }
         found.sure = [first]
 
-        // Each new version may have names, sizes and conversations of its own to follow.
-        var followed = 0, families = Set<String>(), sizes = Set<Int>(), threads = Set<UInt64>()
-        for _ in 0..<5 where followed < found.sure.count {
+        // Each version may have names, sizes and conversations of its own to follow. So may a copy of one that was followed before.
+        var families = Set<String>(), sizes = Set<Int>(), threads = Set<UInt64>()
+        for _ in 0..<5 {
             try Task.checkCancellation()
-            let new = Set(found.sure[followed...])
-            followed = found.sure.count
+            let sure = Set(found.sure)
             var names: [DocumentName] = [], lengths = Set<Int>(), talks = Set<UInt64>()
-            for item in found.copies.values where new.contains(item.print) {
+            for item in found.copies.values where sure.contains(item.print) {
                 names.append(DocumentName(item.copy.name))
                 lengths.insert(item.size)
             }
-            for item in found.sendings.values where new.contains(item.print) {
+            for item in found.sendings.values where sure.contains(item.print) {
                 names.append(DocumentName(item.sending.name))
                 lengths.insert(item.size)
                 talks.insert(item.thread)
@@ -499,6 +498,7 @@ struct DocumentTracer: Sendable {
             names = names.filter { $0.pattern != nil && families.insert(Self.group($0)).inserted }
             lengths = lengths.filter { sizes.insert($0).inserted }
             talks = talks.filter { threads.insert($0).inserted }
+            if names.isEmpty, lengths.isEmpty, talks.isEmpty { break }
 
             for name in names {
                 try Task.checkCancellation()
